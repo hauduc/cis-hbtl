@@ -1,0 +1,2139 @@
+---
+title: "R Notebook"
+output:
+  html_document:
+    self_contained: false
+knit: (function(input, ...) rmarkdown::render(input, output_dir = tempdir()))
+---
+
+# Load libraries and set constants
+```{r}
+# Load constants
+suppressWarnings(suppressMessages(suppressPackageStartupMessages(source("00_setup.R"))))
+
+```
+
+# Read in objects
+```{r}
+# Segments GRanges
+segments_gr_labeled <- readRDS("objects/segments_gr_labeled.RDS")
+segments_tcells     <- readRDS("objects/segments_tcells.RDS")
+
+# Const vectors
+# Get state levels
+epiatlas_state_levels <-
+  segments_gr_labeled %>%
+  map(function(gr) unique(gr$state)) %>%
+  unlist() %>%
+  unique() %>%
+  sort()
+
+# Get colnames-safe version
+epiatlas_state_levels_safe <-
+  epiatlas_state_levels %>% 
+  str_replace_all("/", ".")
+
+# Read in object
+seg_tbl_ct_anno_comb <- readRDS("objects/seg_tbl_ct_anno_comb.RDS")
+
+# Process into GRanges
+seg_gr_ct_anno_comb <-
+  seg_tbl_ct_anno_comb  %>%
+  { GenomicRanges::makeGRangesFromDataFrame(.,
+                                            seqnames.field     = "seqnames",
+                                            start.field        = "start",
+                                            end.field          = "end",
+                                            keep.extra.columns = TRUE) } %>%
+  { seqinfo(.) <- seqinfo(BSgenome.Hsapiens.UCSC.hg38); . } %>%
+  { genome(.)  <- "hg38"; . } %>%
+  keepSeqlevels(const_canonical_chromosomes, pruning.mode = "coarse")
+
+combo_celltypes  <- c(vector_celltypes, "CD4+ T cell", "CD8+ T cell")
+combo_states     <- c("enhancer", epiatlas_state_levels_safe)
+combo_overlaps   <- c("high", "moderate", "low", "stable" )
+combo_modalities <- 
+  expand_grid(combo_celltypes, combo_states) %>% 
+  mutate(modality = str_c(combo_celltypes, "_", combo_states)) %>%
+  pull(last_col())
+
+```
+
+```{r}
+# Get segments intersect set
+segments_intersect_set <-
+  map(combo_modalities, function(current_modality) {
+    map(combo_overlaps, function(current_overlap) {
+      
+      # Get relevant variables
+      current_celltype <- current_modality %>% str_split_i("_", 1) 
+      current_enhancer <- current_modality %>% str_split_i("_", 2) 
+      
+      # Filter
+      seg_gr_ct_anno_comb %>%
+        filter(celltype == current_celltype,
+               !!sym(str_c(current_enhancer, "_cat")) == current_overlap)
+      
+    }) %>% set_names(combo_overlaps)   
+  }) %>% set_names(combo_modalities)
+
+```
+
+# Create function to annotate ranges with EntrezGeneID
+```{r}
+# Any overlap
+get_entrez_from_prom_overlap <- 
+  function(gr) {
+    
+    # Get windows of 2x size around TSS for all genes
+    tss_windows <- 
+      promoters(genes(TxDb.Hsapiens.UCSC.hg38.knownGene), 
+                upstream   = promoter_upstream,
+                downstream = promoter_downstream)
+    
+    # Ignore strandedness
+    strand(gr) <- "*"
+    strand(tss_windows) <- "*"
+    
+    # Get nearest genes that overlap
+    hits_entrez <- 
+      gr %>%
+      join_overlap_inner(tss_windows) %>% 
+      pull(gene_id) %>%                   
+      unique()
+    
+    return(hits_entrez)
+  }
+
+```
+
+# Get Entrez id from 66% overlap with promoter
+```{r}
+get_entrez_from_prom_overlap_frac <-
+  function(gr,
+           txdb          = TxDb.Hsapiens.UCSC.hg38.knownGene,
+           upstream      = promoter_upstream,
+           downstream    = promoter_downstream,
+           min_frac      = 0.66,
+           ignore_strand = TRUE,
+           return_tbl    = FALSE) {
+    
+    stopifnot(methods::is(gr, "GRanges"))
+    
+    genes_gr <-
+      genes(txdb)
+    
+    gene_ids <-
+      NULL
+    
+    # Prefer gene IDs from names() when present and usable (typically Entrez IDs for TxDb knownGene)
+    if (!is.null(names(genes_gr))) {
+      
+      has_usable_names <-
+        length(names(genes_gr)) == length(genes_gr) &&
+        !all(is.na(names(genes_gr))) &&
+        !all(names(genes_gr) == "")
+      
+      # If names() is well-formed, use it as the gene ID vector
+      if (has_usable_names) {
+        gene_ids <-
+          as.character(names(genes_gr))
+      }
+    }
+    
+    # Fall back to a gene_id metadata column if names() was not usable
+    if (is.null(gene_ids) && "gene_id" %in% names(mcols(genes_gr))) {
+      gene_ids <-
+        as.character(genes_gr$gene_id)
+    }
+    
+    # Fall back to GENEID metadata column if gene_id was not available
+    if (is.null(gene_ids) && "GENEID" %in% names(mcols(genes_gr))) {
+      gene_ids <-
+        as.character(genes_gr$GENEID)
+    }
+    
+    # Final fallback: generate stable sequential IDs (keeps lengths consistent even in edge cases)
+    if (is.null(gene_ids)) {
+      gene_ids <-
+        as.character(seq_along(genes_gr))
+    }
+    
+    # Create strand-aware promoter windows around TSS and attach stable promoter IDs + widths
+    tss_windows <-
+      genes_gr %>%
+      promoters(upstream   = promoter_upstream, 
+                downstream = promoter_downstream)
+    
+    tss_windows$prom_gene_id <-
+      gene_ids
+    
+    tss_windows$prom_width <-
+      width(tss_windows)
+    
+    # Optionally ignore strand for overlap matching (after promoter construction)
+    if (ignore_strand) {
+      strand(gr) <- "*"
+      strand(tss_windows) <- "*"
+    }
+    
+    # Compute peak ∩ promoter intersection segments (carrying promoter metadata into overlap result)
+    ov <-
+      gr %>%
+      join_overlap_intersect(tss_windows)
+    
+    # If there are no overlaps at all, return an empty result (or empty tibble for debugging)
+    if (length(ov) == 0L) {
+      
+      # When return_tbl=TRUE, return the expected schema to simplify downstream code
+      if (return_tbl) {
+        
+        out_tbl <-
+          tibble(
+            gene_id = character(),
+            covered_bp = integer(),
+            prom_width = integer(),
+            frac_covered = numeric()
+          )
+        
+        return(out_tbl)
+      }
+      
+      return(character(0))
+    }
+    
+    # Detect the promoter ID column name in the overlap result (handles suffixing like .x/.y)
+    prom_gene_col <-
+      names(mcols(ov)) %>%
+      intersect(c("prom_gene_id", "prom_gene_id.y", "prom_gene_id.x"))
+    
+    # If promoter IDs did not carry through, stop early with a targeted error message
+    if (length(prom_gene_col) == 0L) {
+      
+      stop(
+        "No promoter gene ID column found in overlap result. ",
+        "Expected one of: prom_gene_id, prom_gene_id.y, prom_gene_id.x. ",
+        "Inspect: names(mcols(ov))"
+      )
+    }
+    
+    prom_gene_sym <- sym(prom_gene_col[[1]])
+    
+    # Group overlap segments by promoter ID so we can compute union-covered bp per promoter
+    ov_grouped <-
+      ov %>%
+      group_by(!!prom_gene_sym)
+    
+    # Extract the per-group promoter IDs as a tibble to align with group_split() results
+    keys_tbl <-
+      ov_grouped %>%
+      group_keys() %>%
+      as.data.frame() %>%
+      as_tibble() %>%
+      rename(prom_gene_id = !!prom_gene_sym)
+    
+    # Split overlap segments into a list of GRanges, one per promoter ID group
+    splits <-
+      ov_grouped %>%
+      group_split()
+    
+    # Compute union-covered bp per promoter by reducing segments within each group, then summing widths
+    covered_tbl <-
+      keys_tbl %>%
+      mutate(
+        covered_bp =
+          splits %>%
+          map_int(~ sum(width(.x %>% reduce_ranges())))
+      ) %>%
+      transmute(
+        gene_id = as.character(prom_gene_id),
+        covered_bp = as.integer(covered_bp)
+      )
+    
+    # Build a promoter-width lookup table keyed by promoter ID for downstream fraction calculation
+    prom_tbl <-
+      tss_windows %>%
+      as.data.frame() %>%
+      as_tibble() %>%
+      transmute(
+        gene_id = as.character(prom_gene_id),
+        prom_width = as.integer(prom_width)
+      ) %>%
+      distinct(gene_id, .keep_all = TRUE)
+    
+    # Join covered bp to promoter widths, compute coverage fraction, and filter by min_frac threshold
+    out_tbl <-
+      covered_tbl %>%
+      left_join(prom_tbl, by = "gene_id") %>%
+      mutate(frac_covered = covered_bp / prom_width) %>%
+      filter(!is.na(frac_covered), frac_covered >= min_frac)
+    
+    # Optionally return the full per-gene table for inspection/debugging
+    if (return_tbl) {
+      return(out_tbl)
+    }
+    
+    # Return sorted unique promoter/gene IDs that pass the coverage threshold
+    hits <-
+      out_tbl %>%
+      pull(gene_id) %>%
+      unique() %>%
+      sort()
+    
+    # Return
+    hits
+  }
+
+```
+
+# SEARCH 1: GPROFILER2
+```{r}
+segments_gprof <-
+  future_map(combo_overlaps, function(current_overlap) {
+    future_map(combo_modalities, function(current_modality) {
+      
+      # Get query and background genes
+      query_genes <- get_entrez_from_prom_overlap_frac(segments_intersect_set[[current_modality]][[current_overlap]])
+      
+      # Get gost output
+      gost_output <- 
+        query_genes %>% 
+        gost(numeric_ns = "ENTREZGENE_ACC",
+             significant = FALSE) 
+      
+      # Check gprofiler for query genes
+      if (!is.null(gost_output)) {
+        
+        # Calculate output tibble
+        output_tibble <-
+          gost_output$result %>%
+          as_tibble() %>%
+          arrange(p_value) %>%
+          filter(p_value < 0.05) %>%
+          mutate(modality = current_modality,
+                 rank = seq_along(rownames(.)),
+                 .before = 1) %>%
+          separate_wider_delim(modality, delim = "_", names = c("celltype", "mark"), cols_remove = FALSE)
+        
+        # Progress
+        message(str_c(timestamp(quiet = TRUE), " ", current_modality, " ", current_overlap, " gprofiler2 done"))
+        
+        # Return
+        return(output_tibble)}
+      
+    }, .options = furrr_options(seed = TRUE)) %>% bind_rows()
+  }, .options = furrr_options(seed = TRUE)) %>% set_names(combo_overlaps)
+
+# Save result
+# segments_gprof %>% saveRDS("objects/segments_gprofiler2_v3.RDS")
+
+```
+
+# SEARCH 2: rGREAT
+```{r}
+# Run GREAT
+segments_great <-
+  future_map(combo_overlaps, function(current_overlap) {
+    future_map(combo_modalities, function(current_modality) {
+      
+      # Run GREAT
+      great_res_enrich <-
+        great(gr         = segments_intersect_set[[current_modality]][[current_overlap]],
+              gene_sets  = "msigdb:C2:CP:REACTOME",
+              tss_source = "hg38") %>%
+        getEnrichmentTable() %>%
+        as_tibble() %>%
+        mutate(modality = current_modality,
+               rank = seq_along(rownames(.)),
+               .before = 1) %>%
+        separate_wider_delim(modality, delim = "_", names = c("celltype", "mark"), cols_remove = FALSE)
+      
+      # Progress
+      message(str_c(timestamp(quiet = TRUE), " ", current_modality, " ", current_overlap, " great done"))
+      
+      # Return
+      return(great_res_enrich)
+      
+    }, .options = furrr_options(seed = TRUE)) %>% bind_rows()
+  }, .options = furrr_options(seed = TRUE)) %>% set_names(combo_overlaps)
+
+# Save result
+# segments_great %>% saveRDS("objects/segments_great_v3.RDS")
+
+```
+
+# #####################################################################################################################
+# #####################################################################################################################
+
+# ENRICHMENT ANALYSIS
+```{r}
+alpha        <- 0.05
+neglog10_cap <- 50
+
+# Input contract: a named list of inputs with metadata.
+# Each element should be a list with:
+#   - tbl: the enrichment tibble
+#   - source_type: one of c("gprofiler2","great","reactome_ora")
+#   - file_key: unique identifier used in outputs
+#   - method: label for reporting (e.g. "segments_gprofiler2")
+
+# Example skeleton (replace tbl_* with  actual tibbles):
+inputs <- 
+  list(
+    "segments_gprofiler2_high" = 
+      list(tbl = segments_gprof$high, 
+           source_type = "gprofiler2",
+           file_key = "segments_gprofiler2_high",
+           method = "gprofiler2_promoter"),
+    "segments_gprofiler2_moderate" = 
+      list(tbl = segments_gprof$moderate, 
+           source_type = "gprofiler2",
+           file_key = "segments_gprofiler2_moderate",
+           method = "gprofiler2_promoter"),
+    "segments_gprofiler2_low" = 
+      list(tbl = segments_gprof$low,
+           source_type = "gprofiler2",
+           file_key = "segments_gprofiler2_low",
+           method = "gprofiler2_promoter"),
+    "segments_gprofiler2_stable" = 
+      list(tbl = segments_gprof$stable, 
+           source_type = "gprofiler2",
+           file_key = "segments_gprofiler2_stable",
+           method = "gprofiler2_promoter"),
+    "segments_great_high" = 
+      list(tbl = segments_great$high,
+           source_type = "great",
+           file_key = "segments_great_high",
+           method = "GREAT_region"),
+    "segments_great_moderate" =
+      list(tbl = segments_great$moderate, 
+           source_type = "great",
+           file_key = "segments_great_moderate",
+           method = "GREAT_region"),
+    "segments_great_low" = 
+      list(tbl = segments_great$low, 
+           source_type = "great",
+           file_key = "segments_great_low",
+           method = "GREAT_region"),
+    "segments_great_stable" = 
+      list(tbl = segments_great$stable, 
+           source_type = "great",
+           file_key = "segments_great_stable",
+           method = "GREAT_region"))
+
+# Standardized inputs step
+standardize_input <- 
+  function(tbl, source_type, file_key, method) {
+    
+    stopifnot(is.data.frame(tbl))
+    
+    base <- 
+      tbl %>%
+      mutate(
+        file_key = file_key,
+        method = method,
+        source_type = source_type
+      )
+    
+    out <- switch(
+      source_type,
+      
+      "gprofiler2" = {
+        # Expect: term_id, term_name, source, p_value (already adjusted in typical g:Profiler exports)
+        base %>%
+          transmute(
+            file_key, method, source_type,
+            mark, celltype,
+            modality = coalesce(modality, paste0(mark, "_", celltype)),
+            term_id_std = as.character(term_id),
+            term_display = as.character(term_name),
+            db = as.character(source),
+            p_adj = as.numeric(p_value),
+            p_raw = NA_real_
+          )
+      },
+      
+      "great" = {
+        # Expect: id, p_adjust, p_adjust_hyper (or similar), plus mark/celltype/modality
+        # We score using the min of the two adjusted p-values as described.
+        base %>%
+          transmute(
+            file_key, method, source_type,
+            mark, celltype,
+            modality = coalesce(modality, paste0(mark, "_", celltype)),
+            term_id_std = as.character(id),
+            term_display = {
+              x <- as.character(id)
+              x <- str_replace(x, "^REACTOME_", "")
+              x <- str_replace_all(x, "_", " ")
+              str_to_title(tolower(x))
+            },
+            db = "GREAT_REACTOME",
+            p_adj = pmin(as.numeric(p_adjust), as.numeric(p_adjust_hyper), na.rm = TRUE),
+            p_raw = NA_real_
+          )
+      },
+      
+      stop(glue("Unknown source_type: {source_type}"))
+    )
+    
+    # Defensive checks
+    needed <- c("file_key","method","source_type","mark","celltype","modality",
+                "term_id_std","term_display","db","p_adj")
+    miss <- setdiff(needed, names(out))
+    if (length(miss) > 0) stop(glue("Missing standardized columns: {paste(miss, collapse=', ')}"))
+    
+    out
+  }
+
+# Map standardized all
+standardized_all <- imap_dfr(inputs, ~ standardize_input(.x$tbl, .x$source_type, .x$file_key, .x$method))
+
+```
+
+# Step 3 — Filter to the 3 marks you specified (and define “total” universes)
+# This is where the “universe” for n_total / n_total_sig is defined.
+```{r}
+# Universe counts per file (after mark restriction, before relevance filtering)
+universe_counts <- 
+  standardized_all %>%
+  group_by(file_key, method) %>%
+  summarize(
+    n_total = n(),
+    n_total_sig = sum(!is.na(p_adj) & p_adj <= alpha),
+    .groups = "drop"
+  )
+
+```
+
+# Step 4 — Compute neglog10_p_adj with a cap and safe handling for p==0
+# This is the “strength” scalar used in the scoring function.
+```{r}
+standardized_scored_base <- 
+  standardized_all %>%
+  mutate(p_adj_num = as.numeric(p_adj),
+         neglog10_p_adj = 
+           case_when(is.na(p_adj_num) ~ NA_real_,
+                     p_adj_num <= 0 ~ neglog10_cap,  # underflow/zero treated as "very significant", then capped
+                     TRUE ~ pmin(-log10(p_adj_num), neglog10_cap)))
+
+```
+
+# Step 5 — Define (or import) the mammary pattern_legend
+# For faithful reproduction, use the exact legend you used previously. Below is a scaffold that matches the structure the pipeline expects.
+# Required columns:
+# category, regex, tier ("high"/"medium"), weight
+# expected_celltypes (list-column; c("LC","LP"), etc.; or NULL for “any”)
+```{r}
+pattern_legend <- 
+  tribble(
+    
+    ~category,                 ~regex,                                              ~tier,      ~weight,  ~expected_celltypes,
+    "mammary_breast",          "mammary|breast|ductal",                             "high",     5,        list(NULL),
+    "lactation_milk",          "lactation|milk|alveol",                             "high",     5,        list(NULL),
+    "ductal_branching",        "branch(ing)? morphogenesis|ductal morphogenesis",   "high",     5,        list(NULL),
+    
+    "luminal_lineage",         "luminal|keratin\\s*8|keratin\\s*18|epcam",          "high",     5,        list(c("LC","LP")),
+    "basal_myoepithelial",     "myoepithelial|basal|acta2|tagln|krt5|krt14",        "high",     5,        list(c("BC")),
+    "stromal_fibroblast",      "fibroblast|stromal|extracellular matrix|collagen",  "high",     5,        list(c("SC")),
+    
+    "estrogen_progesterone",   "estrogen|progesterone|esr1|pgr|prolactin",          "medium",   2,        list(NULL),
+    "wnt_notch_tgfb_egfr",     "wnt|notch|tgf.?b|egfr|erbb",                        "medium",   2,        list(NULL),
+    "epithelial_development",  "epithelial.*development|epithelium.*development",   "medium",   2,        list(NULL),
+    "ecm_matrix",              "extracellular matrix|basement membrane|integrin",   "medium",   2,        list(NULL)
+    
+  ) %>% 
+  mutate(tier = factor(tier, levels = c("medium","high")),
+         weight = as.numeric(weight))
+
+lineage_categories          <- c("luminal_lineage", "basal_myoepithelial", "stromal_fibroblast")
+mammary_specific_categories <- c("mammary_breast","lactation_milk","ductal_branching")
+broad_support_categories    <- c("ecm_matrix","wnt_notch_tgfb_egfr","epithelial_development","estrogen_progesterone")
+
+```
+
+# Step 6 — Apply the legend to tag matches and compute category/tier fields
+# This builds:
+# matched_categories (semicolon-delimited string)
+# relevance_tier (max tier among matches)
+# category_weight (max weight among matches)
+# flags: is_mammary_specific, is_lineage_specific, is_broad_support
+```{r}
+match_one_term <- 
+  function(term_display, legend) {
+    
+    term_display <- as.character(term_display)
+    
+    hits <- 
+      legend %>%
+      mutate(is_match = str_detect(term_display, regex(regex, ignore_case = TRUE))) %>%
+      filter(is_match)
+    
+    if (nrow(hits) == 0) {
+      
+      return(list(
+        matched_categories = NA_character_,
+        relevance_tier = NA_character_,
+        category_weight = NA_real_,
+        expected_celltypes = list(NULL),
+        is_mammary_specific = FALSE,
+        is_lineage_specific = FALSE,
+        is_broad_support = FALSE
+      ))
+    }
+    
+    # For expected celltypes: if multiple lineage categories match, we take the union of their expectations
+    expected_sets <- 
+      hits %>%
+      filter(category %in% lineage_categories) %>%
+      pull(expected_celltypes)
+    
+    expected_union <- NULL
+    
+    if (length(expected_sets) > 0) {
+      
+      expected_union <- sort(unique(unlist(expected_sets)))
+      
+      if (length(expected_union) == 0) expected_union <- NULL
+      
+    }
+    
+    tier_max <- if (any(hits$tier == "high")) "high" else "medium"
+    
+    list(
+      matched_categories = paste(sort(unique(hits$category)), collapse = ";"),
+      relevance_tier = tier_max,
+      category_weight = max(hits$weight, na.rm = TRUE),
+      expected_celltypes = list(expected_union),
+      is_mammary_specific = any(hits$category %in% mammary_specific_categories),
+      is_lineage_specific = any(hits$category %in% lineage_categories),
+      is_broad_support = any(hits$category %in% broad_support_categories)
+    )
+  }
+
+annotated <- 
+  standardized_scored_base %>%
+  # ensure term_display exists; if not, try to create it from common alternatives
+  mutate(
+    term_display = if ("term_display" %in% names(.)) term_display else
+      first_present(cur_data(), c("term_name", "Description", "description", "name", "term")),
+    term_norm = str_squish(str_to_lower(term_display)),
+    match = map(term_display, ~ match_one_term(.x, pattern_legend))
+  ) %>%
+  unnest_wider(match)  # expands matched_categories, relevance_tier, etc.
+
+```
+
+# Step 7 — Compute celltype concordance and the concordance weight
+# This implements the “small boost for the cleanest lineage-consistent cases”.
+```{r}
+annotated2 <- 
+  annotated %>%
+  mutate(
+    expected_celltypes_vec = expected_celltypes, # list-column
+    celltype_concordant = map2_lgl(expected_celltypes_vec, celltype, ~ {
+      exp <- .x
+      ct <- as.character(.y)
+      if (is.null(exp) || length(exp) == 0) TRUE else (ct %in% exp)
+    }),
+    concordance_weight = case_when(
+      is_lineage_specific & celltype_concordant ~ 1.5,
+      TRUE ~ 1.0
+    )
+  )
+
+```
+
+# Step 8 — Compute row_score and construct relevant_terms_long
+# This is where non-matching rows are removed.
+```{r}
+relevant_terms_long <- 
+  annotated2 %>%
+  mutate(row_score = neglog10_p_adj * category_weight * concordance_weight) %>%
+  filter(!is.na(matched_categories)) %>%
+  select(
+    file_key, method, source_type,
+    mark, celltype, modality,
+    term_id_std, term_display, term_norm, db,
+    p_adj, p_raw, neglog10_p_adj,
+    matched_categories, relevance_tier, category_weight,
+    expected_celltypes_vec, celltype_concordant, concordance_weight,
+    is_mammary_specific, is_lineage_specific, is_broad_support,
+    row_score
+  )
+
+```
+
+# Step 9 — Collapse to relevant_terms_unique
+# This produces one row per (file_key, term_norm) with “best” and “representative” fields.
+```{r}
+# helper: pick the row that maximizes row_score (ties broken by smallest p_adj)
+pick_best_row <- 
+  function(df) {
+    df %>%
+      arrange(desc(row_score), p_adj) %>%
+      slice(1)
+  }
+
+suppressWarnings({
+  relevant_terms_unique <- 
+    relevant_terms_long %>%
+    group_by(file_key, term_norm) %>%
+    group_modify(~{
+      best <- pick_best_row(.x)
+      tibble(
+        file_key = best$file_key[[1]],
+        method = best$method[[1]],
+        term_norm = best$term_norm[[1]],
+        term_representative = best$term_display[[1]],
+        db_representative = best$db[[1]],
+        n_occurrences = nrow(.x),
+        celltypes = paste(sort(unique(.x$celltype)), collapse = ","),
+        marks = paste(sort(unique(.x$mark)), collapse = ","),
+        modalities = paste(sort(unique(.x$modality)), collapse = ","),
+        best_p_adj = suppressWarnings(min(.x$p_adj, na.rm = TRUE)),
+        p_adj_at_best_score = best$p_adj[[1]],
+        relevance_tier = best$relevance_tier[[1]],
+        matched_categories = best$matched_categories[[1]],
+        is_mammary_specific = best$is_mammary_specific[[1]],
+        is_lineage_specific = best$is_lineage_specific[[1]],
+        is_broad_support = best$is_broad_support[[1]],
+        row_score = best$row_score[[1]]
+      )
+    }) %>%
+    ungroup()
+})
+
+```
+
+# Step 10 — Build summary sheets (including sig denominator)
+# This is where all “output sheets” are created as tibbles.
+# relevant_fraction_sig is computed as
+# n_relevant_sig / n_total_sig
+# and used in file_scores (instead of n_relevant / n_total).
+```{r}
+# 10A) celltype_scores: sum row_score by file_key x celltype
+celltype_scores <- 
+  relevant_terms_long %>%
+  group_by(file_key, method, celltype) %>%
+  summarize(celltype_score = sum(row_score, na.rm = TRUE), .groups = "drop")
+
+# 10B) modality_scores_long: sum row_score by file_key x modality (e.g., H3K27ac_LC)
+modality_scores_long <- 
+  relevant_terms_long %>%
+  group_by(file_key, method, modality) %>%
+  summarize(modality_score = sum(row_score, na.rm = TRUE), .groups = "drop")
+
+# 10C) modality_scores_wide: pivot to columns
+modality_scores_wide <- 
+  modality_scores_long %>%
+  pivot_wider(
+    names_from = modality,
+    values_from = modality_score,
+    values_fill = 0
+  )
+
+# 10D) category_counts: explode matched_categories and count
+category_counts <- 
+  relevant_terms_long %>%
+  separate_rows(matched_categories, sep = ";") %>%
+  group_by(file_key, method, matched_categories) %>%
+  summarize(n = n(), .groups = "drop") %>%
+  rename(category = matched_categories)
+
+# 10E) file_scores: compute summary metrics with relevant_fraction among SIGNIFICANT
+relevant_counts <- 
+  relevant_terms_long %>%
+  group_by(file_key, method) %>%
+  summarize(
+    n_relevant = n(),
+    n_relevant_sig = sum(!is.na(p_adj) & p_adj <= alpha),
+    n_high = sum(relevance_tier == "high", na.rm = TRUE),
+    n_medium = sum(relevance_tier == "medium", na.rm = TRUE),
+    avg_relevant_row_score = mean(row_score, na.rm = TRUE),
+    median_p_adj_relevant = median(p_adj, na.rm = TRUE),
+    lineage_concordance_rate = mean(celltype_concordant[is_lineage_specific], na.rm = TRUE),
+    .groups = "drop"
+  )
+
+unique_counts <- 
+  relevant_terms_unique %>%
+  group_by(file_key, method) %>%
+  summarize(
+    n_relevant_unique = n(),
+    n_relevant_unique_sig = sum(!is.na(best_p_adj) & best_p_adj <= alpha),
+    n_high_unique_sig = sum(!is.na(best_p_adj) & best_p_adj <= alpha & relevance_tier == "high"),
+    sum_unique_term_score = sum(row_score, na.rm = TRUE),
+    mammary_specific_score = sum(row_score[is_mammary_specific], na.rm = TRUE),
+    lineage_specific_score = sum(row_score[is_lineage_specific], na.rm = TRUE),
+    broad_support_score = sum(row_score[is_broad_support], na.rm = TRUE),
+    .groups = "drop"
+  )
+
+file_scores <- 
+  universe_counts %>%
+  left_join(relevant_counts, by = c("file_key","method")) %>%
+  left_join(unique_counts, by = c("file_key","method")) %>%
+  mutate(
+    
+    # Sig denominator:
+    relevant_fraction_sig = if_else(n_total_sig > 0, n_relevant_sig / n_total_sig, NA_real_),
+    
+    # A few stability guards
+    sum_unique_term_score = coalesce(sum_unique_term_score, 0),
+    mammary_specific_score = coalesce(mammary_specific_score, 0),
+    lineage_specific_score = coalesce(lineage_specific_score, 0),
+    broad_support_score = coalesce(broad_support_score, 0),
+    
+    weighted_clean_score = sum_unique_term_score * relevant_fraction_sig,
+    
+    high_sig_fraction_among_relevant_sig =
+      if_else(n_relevant_unique_sig > 0, n_high_unique_sig / n_relevant_unique_sig, NA_real_),
+    
+    composite_clean_score = if_else(
+      sum_unique_term_score > 0,
+      weighted_clean_score * ((mammary_specific_score + lineage_specific_score) / sum_unique_term_score),
+      NA_real_
+    )
+  ) %>%
+  select(
+    file_key, method,
+    n_total, n_total_sig,
+    n_relevant, n_relevant_sig,
+    relevant_fraction_sig,
+    n_high, n_medium,
+    n_relevant_unique, n_relevant_unique_sig, n_high_unique_sig,
+    high_sig_fraction_among_relevant_sig,
+    avg_relevant_row_score, median_p_adj_relevant,
+    lineage_concordance_rate,
+    sum_unique_term_score,
+    mammary_specific_score, lineage_specific_score, broad_support_score,
+    weighted_clean_score, composite_clean_score
+  )
+
+# Final "sheets" object (each element is a tibble)
+enrichment_analysis <- 
+  list(
+    file_scores = file_scores,
+    celltype_scores = celltype_scores,
+    modality_scores_wide = modality_scores_wide,
+    modality_scores_long = modality_scores_long,
+    category_counts = category_counts,
+    relevant_terms_unique = relevant_terms_unique,
+    relevant_terms_long = relevant_terms_long,
+    pattern_legend = pattern_legend
+  )
+
+enrichment_analysis %>% write_xlsx(path = "output/mammary_celltype_relevant_enrichment_terms_3marks_with_modality_scores_v3.xlsx")
+enrichment_analysis %>% saveRDS("objects/enrichment_analysis_v3.RDS")
+
+```
+
+#########################################################################################################
+#########################################################################################################
+# Presentation plots
+```{r}
+pattern_legend %>%
+  mutate(expected_celltypes = expected_celltypes %>% list_flatten() %>% map_chr(function(x) x %>% str_flatten(collapse = ", "))) %>%
+  rename(category_weight = weight,
+         concordant_celltypes = expected_celltypes,
+         relevance_tier = tier) %>%
+  mutate(concordance_weight = case_when(concordant_celltypes == "" ~ 1L,
+                                        concordant_celltypes != "" ~ 1.5)) %>%
+  gt() %>%
+  tab_style(style = cell_text(weight = "bold"),
+            locations = cells_column_labels()) %>%
+  cols_align(align = "center", columns = c(relevance_tier, category_weight, concordant_celltypes, concordance_weight)) %>%
+  gtsave("temp.html")
+
+```
+
+# Show top statistics
+```{r}
+file_scores_prepped <-
+  file_scores %>%
+  mutate(file_key = file_key %>% factor(levels = rev(file_scores$file_key)),
+         method = method %>% factor(levels = c("gprofiler2_promoter_bayes", "gprofiler2_promoter", "GREAT_region"))) 
+
+file_scores_prepped %>%
+  ggplot(aes(x = file_key, y = relevant_fraction_sig)) +
+  geom_col() +
+  coord_flip() +
+  scale_y_continuous(labels = scales::percent) +
+  facet_grid(rows = vars(method), scales = "free_y", space = "free_y") +
+  theme_bw() +
+  theme(strip.text.y = element_text(angle = 0)) +
+  labs(title = "",
+       x     = "peak sets",
+       y     = "percentage of significant terms that are relevant")
+ggsave("plots/fraction of significant terms that are relevant (relevant_fraction_sig) segments.png",
+       units  = "in",
+       width  = 8,
+       height = 4)
+
+file_scores_prepped %>%
+  ggplot(aes(x = file_key, y = weighted_clean_score)) +
+  geom_col() +
+  coord_flip() +
+  facet_grid(rows = vars(method), scales = "free_y", space = "free_y") +
+  theme_bw() +
+  theme(strip.text.y = element_text(angle = 0)) +
+  labs(title = "",
+       x     = "peak sets",
+       y     = "weighted relevance score")
+ggsave("plots/peak set weighted relevance scores segments.png",
+       units  = "in",
+       width  = 8,
+       height = 4)
+
+```
+
+
+######## New plots for modalities
+```{r}
+# Set a default alpha if it is missing
+if (!exists("alpha")) {
+  alpha <- 0.05
+}
+
+# Make sure modality_scores_long exists (compute it from relevant_terms_long if missing)
+if (!exists("modality_scores_long")) {
+  
+  if (!exists("relevant_terms_long")) {
+    stop("relevant_terms_long not found; run the relevant-term scoring step first.")
+  }
+  
+  # Summarize modality_score as sum(row_score) per file_key/method/modality
+  modality_scores_long <-
+    relevant_terms_long %>%
+    group_by(file_key, method, modality) %>%
+    summarize(modality_score = sum(row_score, na.rm = TRUE), .groups = "drop")
+}
+
+# Make sure modality_relevant_fractions exists (compute it from standardized_all + relevant_terms_long if missing)
+if (!exists("modality_relevant_fractions")) {
+  
+  if (!exists("standardized_all")) {
+    stop("standardized_all not found; run the standardize + 3-mark filter step first.")
+  }
+  
+  if (!exists("relevant_terms_long")) {
+    stop("relevant_terms_long not found; run the relevant-term scoring step first.")
+  }
+  
+  # Add modality as mark_celltype if missing in standardized_all
+  if (!"modality" %in% names(standardized_all)) {
+    
+    # Create modality identifiers as mark_celltype
+    standardized_all <-
+      standardized_all %>%
+      mutate(modality = paste0(mark, "_", celltype))
+  }
+  
+  # Add modality as mark_celltype if missing in relevant_terms_long
+  if (!"modality" %in% names(relevant_terms_long)) {
+    
+    # Create modality identifiers as mark_celltype
+    relevant_terms_long <-
+      relevant_terms_long %>%
+      mutate(modality = paste0(mark, "_", celltype))
+  }
+  
+  # Add a placeholder method column if missing to keep joins consistent
+  if (!"method" %in% names(standardized_all)) {
+    
+    # Keep method present for joins
+    standardized_all <-
+      standardized_all %>%
+      mutate(method = NA_character_)
+  }
+  
+  # Add a placeholder method column if missing to keep joins consistent
+  if (!"method" %in% names(relevant_terms_long)) {
+    
+    # Keep method present for joins
+    relevant_terms_long <-
+      relevant_terms_long %>%
+      mutate(method = NA_character_)
+  }
+  
+  # Compute per-file, per-modality universe sizes (total + significant)
+  modality_universe_counts <-
+    standardized_all %>%
+    group_by(file_key, method, modality) %>%
+    summarize(
+      n_total = n(),
+      n_total_sig = sum(!is.na(p_adj) & p_adj <= alpha),
+      .groups = "drop"
+    )
+  
+  # Compute per-file, per-modality relevant sizes (regex-matched total + significant)
+  modality_relevant_counts <-
+    relevant_terms_long %>%
+    group_by(file_key, method, modality) %>%
+    summarize(
+      n_relevant = n(),
+      n_relevant_sig = sum(!is.na(p_adj) & p_adj <= alpha),
+      .groups = "drop"
+    )
+  
+  # Join universe + relevant counts and compute relevant fractions (overall + among significant)
+  modality_relevant_fractions <-
+    modality_universe_counts %>%
+    left_join(modality_relevant_counts, by = c("file_key", "method", "modality")) %>%
+    mutate(
+      n_relevant = coalesce(n_relevant, 0L),
+      n_relevant_sig = coalesce(n_relevant_sig, 0L),
+      relevant_fraction = n_relevant / n_total,
+      relevant_fraction_sig =
+        if_else(n_total_sig > 0, n_relevant_sig / n_total_sig, NA_real_)
+    )
+}
+
+# Build modality table with modality_score, modality relevant fraction, and modality weighted score
+modality_weighted_tbl <-
+  modality_scores_long %>%
+  left_join(
+    modality_relevant_fractions %>%
+      select(file_key, method, modality, relevant_fraction, relevant_fraction_sig),
+    by = c("file_key", "method", "modality")
+  ) %>%
+  mutate(
+    modality_weighted_score = modality_score * relevant_fraction_sig
+  ) %>%
+  select(
+    file_key,
+    method,
+    modality,
+    modality_score,
+    modality_relevant_fraction = relevant_fraction_sig,
+    modality_weighted_score
+  )
+
+```
+
+<!-- # Plot modality scores -->
+<!-- ```{r} -->
+<!-- modality_weighted_tbl_completed <- -->
+<!--   modality_weighted_tbl %>% -->
+<!--   filter(!is.na(modality)) %>% -->
+<!--   complete( -->
+<!--     file_key, -->
+<!--     modality, -->
+<!--     fill = list(modality_relevant_fraction = 0) -->
+<!--   ) %>% -->
+<!--   mutate(modality =  -->
+<!--            tidytext::reorder_within( -->
+<!--              modality, -->
+<!--              modality_relevant_fraction, -->
+<!--              file_key, -->
+<!--              fun = mean)) %>% -->
+<!--   filter(file_key %>% str_detect("_great_")) %>% -->
+<!--   mutate(file_key = case_when(file_key == "segments_great_high"     ~ "GREAT hits, high var. segments", -->
+<!--                               file_key == "segments_great_moderate" ~ "GREAT hits, moderate var. segments", -->
+<!--                               file_key == "segments_great_low"      ~ "GREAT hits, low var. segments", -->
+<!--                               file_key == "segments_great_stable"   ~ "GREAT hits, stable var. segments") %>% -->
+<!--            factor(levels = c("GREAT hits, high var. segments", -->
+<!--                              "GREAT hits, moderate var. segments", -->
+<!--                              "GREAT hits, low var. segments", -->
+<!--                              "GREAT hits, stable var. segments"))) -->
+
+<!-- p <- -->
+<!--   modality_weighted_tbl_completed %>% -->
+<!--   filter(str_starts(modality, str_c(vector_celltypes, collapse = "|"))) %>% -->
+<!--   ggplot(aes(x = modality, y = modality_relevant_fraction)) + -->
+<!--   geom_col() + -->
+<!--   coord_flip() + -->
+<!--   facet_wrap(vars(file_key), nrow = 1, scales = "free_y") + -->
+<!--   tidytext::scale_x_reordered() + -->
+<!--   scale_y_continuous(labels = scales::percent) + -->
+<!--   theme_bw() + -->
+<!--   theme( -->
+<!--     plot.title = element_blank(), -->
+<!--     axis.title.y = element_blank() -->
+<!--   ) + -->
+<!--   labs( -->
+<!--     title = , -->
+<!--     x = element_blank(), -->
+<!--     y = "percentage of significant terms that are relevant" -->
+<!--   ) -->
+
+<!-- ggsave("plots/modality modality_relevant_fraction scores segments only breast cell types.png", -->
+<!--        plot   = p, -->
+<!--        units  = "in", -->
+<!--        dpi    = 600, -->
+<!--        width  = 16, -->
+<!--        height = 12) -->
+
+<!-- ``` -->
+
+<!-- # Top and bottom 20 -->
+<!-- ```{r} -->
+<!-- plot_tbl_sliced <- -->
+<!--   modality_weighted_tbl_completed %>% -->
+<!--   filter(str_starts(modality, str_c(vector_celltypes, collapse = "|"))) %>% -->
+<!--   mutate(label_clean = str_remove(as.character(modality), "___.*$")) %>% -->
+<!--   group_by(file_key) %>% -->
+<!--   mutate(val_rank = rank(modality_relevant_fraction, ties.method = "first"), -->
+<!--          n        = n()) %>% -->
+<!--   filter(val_rank <= 20 | val_rank > n - 20) %>% -->
+<!--   mutate(half = factor(if_else(val_rank > 20, "Top 20", "Bottom 20"), -->
+<!--                        levels = c("Top 20", "Bottom 20"))) %>% -->
+<!--   ungroup() %>% -->
+<!--   mutate(panel_key = factor( -->
+<!--     if_else(half == "Top 20", -->
+<!--             str_c(file_key, ", top 20"), -->
+<!--             str_c(file_key, ", bottom 20")), -->
+<!--     levels = c( -->
+<!--       "GREAT hits, high var. segments, top 20", -->
+<!--       "GREAT hits, high var. segments, bottom 20", -->
+<!--       "GREAT hits, moderate var. segments, top 20", -->
+<!--       "GREAT hits, moderate var. segments, bottom 20", -->
+<!--       "GREAT hits, low var. segments, top 20", -->
+<!--       "GREAT hits, low var. segments, bottom 20", -->
+<!--       "GREAT hits, stable var. segments, top 20", -->
+<!--       "GREAT hits, stable var. segments, bottom 20" -->
+<!--     ))) %>% -->
+<!--   group_by(panel_key) %>% -->
+<!--   mutate(modality_panel = factor( -->
+<!--     str_c(as.character(panel_key), "|||", label_clean), -->
+<!--     levels = str_c(as.character(panel_key), "|||", label_clean)[order(modality_relevant_fraction)] -->
+<!--   )) %>% -->
+<!--   ungroup() -->
+
+<!-- p <- -->
+<!--   plot_tbl_sliced %>% -->
+<!--   ggplot(aes(x = modality_panel, y = modality_relevant_fraction)) + -->
+<!--   geom_col(fill = "grey30") + -->
+<!--   coord_flip() + -->
+<!--   ggh4x::facet_wrap2(vars(panel_key), -->
+<!--                      ncol   = 4, -->
+<!--                      dir    = "v", -->
+<!--                      scales = "free_y") + -->
+<!--   scale_x_discrete(labels = function(x) str_replace(x, regex("^.+\\|\\|\\|", dotall = TRUE), "")) + -->
+<!--   scale_y_continuous(labels = scales::percent, -->
+<!--                      expand = expansion(mult = c(0, 0.02))) + -->
+<!--   theme_bw() + -->
+<!--   theme(axis.text.y        = element_text(size  = 9), -->
+<!--         axis.title.y       = element_blank(), -->
+<!--         panel.grid.major.y = element_blank(), -->
+<!--         plot.title         = element_blank(), -->
+<!--         strip.text         = element_text(size  = 8.5)) + -->
+<!--   labs(y = "percentage of significant terms that are relevant") -->
+
+<!-- ggsave("plots/modality modality_relevant_fraction scores segments only breast cell types top bottom 20.png", -->
+<!--        plot   = p, -->
+<!--        units  = "in", -->
+<!--        dpi    = 600, -->
+<!--        width  = 16, -->
+<!--        height = 7.5) -->
+
+<!-- ``` -->
+
+# NEW Fig. 3c version
+```{r}
+# ── Fig. 3c: GREAT relevance fraction, enhancer mnemonics only ────────────────
+enhancer_mnemonics <- c("enhancer", "EnhA1", "EnhA2", "EnhBiv", "EnhG1", "EnhG2", "EnhWk")
+
+modality_weighted_tbl_enh <-
+  modality_weighted_tbl %>%
+  filter(!is.na(modality)) %>%
+  complete(
+    file_key,
+    modality,
+    fill = list(modality_relevant_fraction = 0)
+  ) %>%
+  filter(file_key %>% str_detect("_great_")) %>%
+  mutate(
+    celltype = str_split_i(modality, "_", 1),
+    enh_mark = str_split_i(modality, "_", 2)
+  ) %>%
+  filter(
+    celltype %in% vector_celltypes,
+    enh_mark %in% enhancer_mnemonics
+  ) %>%
+  mutate(
+    file_key = case_when(
+      file_key == "segments_great_high"     ~ "GREAT hits, high var. segments",
+      file_key == "segments_great_moderate" ~ "GREAT hits, moderate var. segments",
+      file_key == "segments_great_low"      ~ "GREAT hits, low var. segments",
+      file_key == "segments_great_stable"   ~ "GREAT hits, stable segments"
+    ) %>%
+      factor(levels = c("GREAT hits, high var. segments",
+                        "GREAT hits, moderate var. segments",
+                        "GREAT hits, low var. segments",
+                        "GREAT hits, stable segments")),
+    celltype = factor(celltype, levels = vector_celltypes),
+    # each bar is a unique modality (celltype_mnemonic), reordered per panel
+    bar_label = tidytext::reorder_within(
+      x      = modality,
+      by     = modality_relevant_fraction,
+      within = file_key
+    )
+  )
+
+p_fig3c <-
+  modality_weighted_tbl_enh %>%
+  ggplot(aes(x = bar_label, y = modality_relevant_fraction, fill = celltype)) +
+  geom_col(width = 0.7) +
+  coord_flip() +
+  facet_wrap(vars(file_key), nrow = 1, scales = "free_y") +
+  # strip the ___panel suffix, then replace the underscore with a space
+  scale_x_discrete(
+    labels = function(x) str_remove(x, "___.*$") %>% str_replace("_", " ")
+  ) +
+  scale_fill_manual(values = vector_celltype_colors_light) +
+  scale_y_continuous(labels = scales::percent) +
+  theme_bw() +
+  theme(
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor.x = element_blank(),
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor.y = element_blank()
+  ) +
+  labs(
+    x    = "EpiAtlas mnemonic",
+    y    = "percentage of significant terms that are relevant",
+    fill = "cell type"
+  )
+
+ggsave(
+  "plots/fig 3c great_relevance_fraction_enhancer_mnemonics_v1.png",
+  plot   = p_fig3c,
+  units  = "in",
+  dpi    = 600,
+  width  = 16 * 0.9,
+  height = 6  * 0.9
+)
+
+```
+
+# Fig. S28
+```{r}
+modality_weighted_tbl_enh_full <-
+  modality_weighted_tbl %>%
+  filter(!is.na(modality)) %>%
+  complete(
+    file_key,
+    modality,
+    fill = list(modality_relevant_fraction = 0)
+  ) %>%
+  filter(file_key %>% str_detect("_great_")) %>%
+  mutate(
+    celltype = str_split_i(modality, "_", 1),
+    enh_mark = str_split_i(modality, "_", 2)
+  ) %>%
+  filter(
+    celltype %in% vector_celltypes,
+    # enh_mark %in% enhancer_mnemonics
+  ) %>%
+  mutate(
+    file_key = case_when(
+      file_key == "segments_great_high"     ~ "GREAT hits, high var. segments",
+      file_key == "segments_great_moderate" ~ "GREAT hits, moderate var. segments",
+      file_key == "segments_great_low"      ~ "GREAT hits, low var. segments",
+      file_key == "segments_great_stable"   ~ "GREAT hits, stable segments"
+    ) %>%
+      factor(levels = c("GREAT hits, high var. segments",
+                        "GREAT hits, moderate var. segments",
+                        "GREAT hits, low var. segments",
+                        "GREAT hits, stable segments")),
+    celltype = factor(celltype, levels = vector_celltypes),
+    # each bar is a unique modality (celltype_mnemonic), reordered per panel
+    bar_label = tidytext::reorder_within(
+      x      = modality,
+      by     = modality_relevant_fraction,
+      within = file_key
+    )
+  )
+
+p_fig3c <-
+  modality_weighted_tbl_enh_full %>%
+  ggplot(aes(x = bar_label, y = modality_relevant_fraction, fill = celltype)) +
+  geom_col(width = 0.7) +
+  coord_flip() +
+  facet_wrap(vars(file_key), nrow = 1, scales = "free_y") +
+  # strip the ___panel suffix, then replace the underscore with a space
+  scale_x_discrete(
+    labels = function(x) str_remove(x, "___.*$") %>% str_replace("_", " ")
+  ) +
+  scale_fill_manual(values = vector_celltype_colors_light) +
+  scale_y_continuous(labels = scales::percent) +
+  theme_bw() +
+  theme(
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor.x = element_blank(),
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor.y = element_blank()
+  ) +
+  labs(
+    x    = "EpiAtlas mnemonic",
+    y    = "percentage of significant terms that are relevant",
+    fill = "cell type"
+  )
+
+ggsave(
+  "plots/fig s28 great_relevance_fraction_enhancer_mnemonics_v1.png",
+  plot   = p_fig3c,
+  units  = "in",
+  dpi    = 600,
+  width  = 16 * 0.9,
+  height = 16 * 0.9
+)
+
+```
+
+# Fig. 3c and S28 enhancers merged revised versions
+```{r}
+# ── Fig. 3c: GREAT relevance fraction, merged enhancer mnemonics ──────────────
+enhancer_merge_map <-
+  tribble(
+    ~enh_mark,  ~enh_merged,
+    "enhancer",  "enhancer",
+    "EnhA1",     "EnhA",
+    "EnhA2",     "EnhA",
+    "EnhG1",     "EnhG",
+    "EnhG2",     "EnhG",
+    "EnhWk",     "EnhWk",
+    "EnhBiv",    "EnhBiv"
+  )
+
+merged_enhancer_levels <- c("enhancer", "EnhA", "EnhG", "EnhWk", "EnhBiv")
+
+modality_weighted_tbl_enh_merged <-
+  modality_relevant_fractions %>%
+  filter(file_key %>% str_detect("_great_")) %>%
+  mutate(
+    celltype = str_split_i(modality, "_", 1),
+    enh_mark = str_split_i(modality, "_", 2)
+  ) %>%
+  filter(celltype %in% vector_celltypes) %>%
+  inner_join(enhancer_merge_map, by = "enh_mark") %>%
+  group_by(file_key, celltype, enh_merged) %>%
+  summarize(
+    n_total_sig    = sum(n_total_sig, na.rm = TRUE),
+    n_relevant_sig = sum(n_relevant_sig, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  # ensure all 4 celltypes × 5 merged enhancers × 4 file_keys are present
+  complete(
+    file_key,
+    celltype = vector_celltypes,
+    enh_merged = merged_enhancer_levels,
+    fill = list(n_total_sig = 0, n_relevant_sig = 0)
+  ) %>%
+  mutate(
+    modality_relevant_fraction = if_else(
+      n_total_sig > 0, n_relevant_sig / n_total_sig, 0
+    ),
+    modality = paste0(celltype, "_", enh_merged),
+    file_key = case_when(
+      file_key == "segments_great_high"     ~ "GREAT hits, high var. segments",
+      file_key == "segments_great_moderate" ~ "GREAT hits, moderate var. segments",
+      file_key == "segments_great_low"      ~ "GREAT hits, low var. segments",
+      file_key == "segments_great_stable"   ~ "GREAT hits, stable segments",
+      TRUE                                  ~ as.character(file_key)
+    ) %>%
+      factor(levels = c("GREAT hits, high var. segments",
+                         "GREAT hits, moderate var. segments",
+                         "GREAT hits, low var. segments",
+                         "GREAT hits, stable segments")),
+    celltype = factor(celltype, levels = vector_celltypes),
+    bar_label = tidytext::reorder_within(
+      x      = modality,
+      by     = modality_relevant_fraction,
+      within = file_key
+    )
+  )
+
+p_fig3c <-
+  modality_weighted_tbl_enh_merged %>%
+  ggplot(aes(x = bar_label, y = modality_relevant_fraction, fill = celltype)) +
+  geom_col(width = 0.7) +
+  coord_flip() +
+  facet_wrap(vars(file_key), nrow = 1, scales = "free_y") +
+  scale_x_discrete(
+    labels = function(x) str_remove(x, "___.*$") %>% str_replace("_", " ")
+  ) +
+  scale_fill_manual(values = vector_celltype_colors_light) +
+  scale_y_continuous(labels = scales::percent) +
+  theme_bw() +
+  theme(
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor.x = element_blank(),
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor.y = element_blank()
+  ) +
+  labs(
+    x    = "EpiAtlas mnemonic",
+    y    = "percentage of significant terms that are relevant",
+    fill = "cell type"
+  )
+
+ggsave(
+  "plots/fig3c_great_relevance_merged_enhancers_v1.png",
+  plot   = p_fig3c,
+  width  = 16 * 0.9,
+  height = 5,
+  units  = "in",
+  dpi    = 600
+)
+
+# ── Fig. S28: ALL mnemonics, merged enhancer sub-states ───────────────────────
+# non-enhancer states pass through as-is
+all_merge_map <-
+  tibble(enh_mark = c("enhancer", epiatlas_state_levels_safe)) %>%
+  mutate(
+    enh_merged = case_when(
+      enh_mark %in% c("EnhA1", "EnhA2") ~ "EnhA",
+      enh_mark %in% c("EnhG1", "EnhG2") ~ "EnhG",
+      TRUE                               ~ enh_mark
+    )
+  )
+
+all_merged_levels <-
+  all_merge_map %>%
+  distinct(enh_merged) %>%
+  pull(enh_merged)
+
+modality_weighted_tbl_all_merged <-
+  modality_relevant_fractions %>%
+  filter(file_key %>% str_detect("_great_")) %>%
+  mutate(
+    celltype = str_split_i(modality, "_", 1),
+    enh_mark = str_split_i(modality, "_", 2)
+  ) %>%
+  filter(celltype %in% vector_celltypes) %>%
+  inner_join(all_merge_map, by = "enh_mark") %>%
+  group_by(file_key, celltype, enh_merged) %>%
+  summarize(
+    n_total_sig    = sum(n_total_sig, na.rm = TRUE),
+    n_relevant_sig = sum(n_relevant_sig, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    modality_relevant_fraction = if_else(
+      n_total_sig > 0, n_relevant_sig / n_total_sig, 0
+    ),
+    modality = paste0(celltype, "_", enh_merged),
+    file_key = case_when(
+      file_key == "segments_great_high"     ~ "GREAT hits, high var. segments",
+      file_key == "segments_great_moderate" ~ "GREAT hits, moderate var. segments",
+      file_key == "segments_great_low"      ~ "GREAT hits, low var. segments",
+      file_key == "segments_great_stable"   ~ "GREAT hits, stable segments"
+    ) %>%
+      factor(levels = c("GREAT hits, high var. segments",
+                         "GREAT hits, moderate var. segments",
+                         "GREAT hits, low var. segments",
+                         "GREAT hits, stable segments")),
+    celltype = factor(celltype, levels = vector_celltypes),
+    bar_label = tidytext::reorder_within(
+      x      = modality,
+      by     = modality_relevant_fraction,
+      within = file_key
+    )
+  )
+
+p_figs28 <-
+  modality_weighted_tbl_all_merged %>%
+  ggplot(aes(x = bar_label, y = modality_relevant_fraction, fill = celltype)) +
+  geom_col(width = 0.7) +
+  coord_flip() +
+  facet_wrap(vars(file_key), nrow = 1, scales = "free_y") +
+  scale_x_discrete(
+    labels = function(x) str_remove(x, "___.*$") %>% str_replace("_", " ")
+  ) +
+  scale_fill_manual(values = vector_celltype_colors_light) +
+  scale_y_continuous(labels = scales::percent) +
+  theme_bw() +
+  theme(
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor.x = element_blank(),
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor.y = element_blank()
+  ) +
+  labs(
+    x    = "EpiAtlas mnemonic",
+    y    = "percentage of significant terms that are relevant",
+    fill = "cell type"
+  )
+
+ggsave(
+  "plots/figs28_great_relevance_all_merged_v1.png",
+  plot   = p_figs28,
+  width  = 16 * 0.9,
+  height = 14 * 0.9,
+  units  = "in",
+  dpi    = 600
+)
+```
+
+```{r}
+# ═══════════════════════════════════════════════════════════════════════════════
+# Per-enhancer-type directional trend test across variability gradient
+# ═══════════════════════════════════════════════════════════════════════════════
+
+# ─── Build the complete fraction table with bin rank ──────────────────────────
+enh_trend_tbl <-
+  modality_relevant_fractions %>%
+  filter(file_key %>% str_detect("_great_")) %>%
+  mutate(
+    celltype = str_split_i(modality, "_", 1),
+    enh_mark = str_split_i(modality, "_", 2)
+  ) %>%
+  filter(celltype %in% vector_celltypes) %>%
+  inner_join(enhancer_merge_map, by = "enh_mark") %>%
+  group_by(file_key, celltype, enh_merged) %>%
+  summarize(
+    n_total_sig    = sum(n_total_sig, na.rm = TRUE),
+    n_relevant_sig = sum(n_relevant_sig, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  complete(
+    file_key,
+    celltype = vector_celltypes,
+    enh_merged = merged_enhancer_levels,
+    fill = list(n_total_sig = 0, n_relevant_sig = 0)
+  ) %>%
+  mutate(
+    frac = if_else(n_total_sig > 0, n_relevant_sig / n_total_sig, 0),
+    bin = case_when(
+      str_detect(file_key, "high")     ~ "high",
+      str_detect(file_key, "moderate") ~ "moderate",
+      str_detect(file_key, "low")      ~ "low",
+      str_detect(file_key, "stable")   ~ "stable"
+    ),
+    # ordered rank: 1 = high (most variable) through 4 = stable (most stable)
+    bin_rank = case_when(
+      bin == "high"     ~ 1L,
+      bin == "moderate" ~ 2L,
+      bin == "low"      ~ 3L,
+      bin == "stable"   ~ 4L
+    ),
+    bin = factor(bin, levels = c("high", "moderate", "low", "stable"))
+  )
+
+# ─── Per-enhancer-type Spearman trend test ────────────────────────────────────
+# For each enhancer type, correlate bin_rank with fraction across all
+# cell types (n = 4 celltypes × 4 bins = 16 per enhancer type)
+trend_results <-
+  enh_trend_tbl %>%
+  group_by(enh_merged) %>%
+  group_modify(function(.x, .y) {
+    cor_out <- cor.test(
+      .x$bin_rank,
+      .x$frac,
+      method      = "spearman",
+      exact       = FALSE
+    )
+    tibble(
+      n_obs    = nrow(.x),
+      rho      = cor_out$estimate,
+      p_value  = cor_out$p.value
+    )
+  }) %>%
+  ungroup() %>%
+  mutate(
+    p_adj = p.adjust(p_value, method = "BH"),
+    significance = case_when(
+      p_adj < 0.001 ~ "***",
+      p_adj < 0.01  ~ "**",
+      p_adj < 0.05  ~ "*",
+      TRUE          ~ "ns"
+    ),
+    direction = case_when(
+      rho > 0  ~ "increases with stability",
+      rho < 0  ~ "decreases with stability",
+      TRUE     ~ "no trend"
+    )
+  )
+
+message("Per-enhancer-type trend across variability gradient:")
+print(trend_results)
+
+# ─── Per-bin summary for reporting ────────────────────────────────────────────
+bin_means_by_enh <-
+  enh_trend_tbl %>%
+  group_by(enh_merged, bin) %>%
+  summarize(
+    mean_frac = mean(frac),
+    sd_frac   = sd(frac),
+    .groups = "drop"
+  ) %>%
+  pivot_wider(
+    names_from  = bin,
+    values_from = c(mean_frac, sd_frac),
+    names_glue  = "{.value}_{bin}"
+  )
+
+message("Mean fraction per enhancer type per bin:")
+print(bin_means_by_enh)
+
+# ─── Pairwise high-vs-stable test per enhancer type ──────────────────────────
+# Wilcoxon rank-sum comparing the 4 cell-type fractions in high vs stable
+# for each enhancer type (supplements the gradient test with a direct
+# extreme-bin comparison)
+pairwise_results <-
+  enh_trend_tbl %>%
+  filter(bin %in% c("high", "stable")) %>%
+  group_by(enh_merged) %>%
+  group_modify(function(.x, .y) {
+    high_fracs   <- .x$frac[.x$bin == "high"]
+    stable_fracs <- .x$frac[.x$bin == "stable"]
+
+    # guard against identical vectors
+    if (length(unique(c(high_fracs, stable_fracs))) == 1) {
+      return(tibble(
+        mean_high = mean(high_fracs), mean_stable = mean(stable_fracs),
+        delta = 0, p_value = 1
+      ))
+    }
+
+    wilcox_out <- wilcox.test(
+      stable_fracs,
+      high_fracs,
+      exact       = FALSE,
+      alternative = "two.sided"
+    )
+
+    tibble(
+      mean_high   = mean(high_fracs),
+      mean_stable = mean(stable_fracs),
+      delta       = mean(stable_fracs) - mean(high_fracs),
+      p_value     = wilcox_out$p.value
+    )
+  }) %>%
+  ungroup() %>%
+  mutate(
+    p_adj = p.adjust(p_value, method = "BH"),
+    significance = case_when(
+      p_adj < 0.001 ~ "***",
+      p_adj < 0.01  ~ "**",
+      p_adj < 0.05  ~ "*",
+      TRUE          ~ "ns"
+    ),
+    direction = case_when(
+      delta > 0  ~ "stable > high",
+      delta < 0  ~ "stable < high",
+      TRUE       ~ "equal"
+    )
+  )
+
+message("Pairwise high-vs-stable Wilcoxon per enhancer type:")
+print(pairwise_results)
+
+# ─── Save ─────────────────────────────────────────────────────────────────────
+trend_test_results <-
+  list(
+    trend_spearman   = trend_results,
+    bin_means        = bin_means_by_enh,
+    pairwise_wilcox  = pairwise_results,
+    full_data        = enh_trend_tbl
+  )
+
+saveRDS(trend_test_results, "objects/trend_test_mammary_relevance_by_enhtype.RDS")
+write_csv(trend_results, "output/trend_test_spearman_by_enhtype.csv")
+write_csv(pairwise_results, "output/pairwise_wilcox_high_vs_stable_by_enhtype.csv")
+```
+
+
+```{r}
+# ═══════════════════════════════════════════════════════════════════════════════
+# Jonckheere-Terpstra test per enhancer type 
+# ═══════════════════════════════════════════════════════════════════════════════
+
+jt_results <-
+  enh_trend_tbl %>%
+  group_by(enh_merged) %>%
+  group_modify(function(.x, .y) {
+
+    .x <- .x %>% arrange(bin_rank)
+
+    jt_out <- JonckheereTerpstraTest(
+      x        = .x$frac,
+      g        = factor(.x$bin_rank, ordered = TRUE),
+      nperm    = 10000
+    )
+
+    tibble(
+      n_obs        = nrow(.x),
+      jt_stat      = jt_out$statistic,
+      p_value      = jt_out$p.value,
+      spearman_rho = cor(.x$bin_rank, .x$frac, method = "spearman")
+    )
+  }) %>%
+  ungroup() %>%
+  mutate(
+    p_adj = p.adjust(p_value, method = "BH"),
+    significance = case_when(
+      p_adj < 0.001 ~ "***",
+      p_adj < 0.01  ~ "**",
+      p_adj < 0.05  ~ "*",
+      TRUE          ~ "ns"
+    ),
+    direction = case_when(
+      spearman_rho > 0  ~ "increases with stability",
+      spearman_rho < 0  ~ "decreases with stability",
+      TRUE              ~ "no trend"
+    )
+  )
+
+message("Jonckheere-Terpstra trend test per enhancer type:")
+print(jt_results)
+
+trend_test_results$jt_results <- jt_results
+saveRDS(trend_test_results, "objects/trend_test_mammary_relevance_by_enhtype.RDS")
+write_csv(jt_results, "output/jt_test_by_enhtype.csv")
+```
+
+# Final JT plotting version
+```{r}
+# ─── Toggle: set to TRUE to include synthetic merged "enhancer", FALSE to exclude
+include_synthetic_enhancer <- FALSE
+
+# filter merged enhancer levels based on toggle
+plot_enhancer_levels <-
+  if (include_synthetic_enhancer) {
+    merged_enhancer_levels
+  } else {
+    setdiff(merged_enhancer_levels, "enhancer")
+  }
+
+fig3c_point_tbl <-
+  enh_trend_tbl %>%
+  filter(enh_merged %in% plot_enhancer_levels) %>%   # apply toggle
+  mutate(
+    bin        = factor(bin, levels = c("high", "moderate", "low", "stable")),
+    enh_merged = factor(enh_merged, levels = plot_enhancer_levels),
+    celltype   = factor(celltype, levels = vector_celltypes)
+  )
+
+global_y_max <- max(fig3c_point_tbl$frac, na.rm = TRUE)
+
+jt_anno_tbl <-
+  jt_results %>%
+  filter(enh_merged %in% plot_enhancer_levels) %>%   # apply toggle
+  mutate(enh_merged = factor(enh_merged, levels = plot_enhancer_levels)) %>%
+  left_join(
+    fig3c_point_tbl %>%
+      group_by(enh_merged) %>%
+      summarize(y_max = max(frac, na.rm = TRUE), .groups = "drop"),
+    by = "enh_merged"
+  ) %>%
+  mutate(
+    y_tick = y_max + 0.006,
+    y_bar  = y_max + 0.010,
+    y_star = y_max + 0.018,
+    label  = if_else(p_adj < 0.05, "*", "NS.")
+  )
+
+p_fig3c_revised <-
+  fig3c_point_tbl %>%
+  ggplot(aes(x = bin, y = frac)) +
+  stat_summary(
+    fun       = mean,
+    geom      = "crossbar",
+    width     = 0.4,
+    linewidth = 0.4,
+    color     = "black",
+    alpha     = 0.6
+  ) +
+  ggbeeswarm::geom_beeswarm(
+    aes(color = celltype),
+    cex       = 3,
+    size      = 2.5,
+    alpha     = 0.85
+  ) +
+  # bracket: horizontal bar
+  geom_segment(
+    data        = jt_anno_tbl,
+    aes(x = 1, xend = 4, y = y_bar, yend = y_bar),
+    linewidth   = 0.5,   # thicker bracket
+    color       = "black",
+    inherit.aes = FALSE
+  ) +
+  # bracket: left tick
+  geom_segment(
+    data        = jt_anno_tbl,
+    aes(x = 1, xend = 1, y = y_tick, yend = y_bar),
+    linewidth   = 0.5,   # thicker bracket
+    color       = "black",
+    inherit.aes = FALSE
+  ) +
+  # bracket: right tick
+  geom_segment(
+    data        = jt_anno_tbl,
+    aes(x = 4, xend = 4, y = y_tick, yend = y_bar),
+    linewidth   = 0.5,   # thicker bracket
+    color       = "black",
+    inherit.aes = FALSE
+  ) +
+  # significance label: * or NS.
+  geom_text(
+    data        = jt_anno_tbl,
+    aes(x = 2.5, y = y_star, label = label),
+    size        = 3.5,
+    inherit.aes = FALSE
+  ) +
+  facet_wrap(vars(enh_merged), nrow = 1) +
+  scale_color_manual(values = vector_celltype_colors) +
+  scale_y_continuous(
+    labels = scales::percent,
+    expand = expansion(mult = c(0.02, 0.08))
+  ) +
+  theme_bw() +
+  theme(
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    legend.position  = "right",
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  ) +
+  labs(
+    x     = "enhancer variability category",
+    y     = "percentage of significant Reactome\nterms matching mammary keywords",
+    color = "cell type"
+  )
+
+ggsave(
+  "plots/fig3c_point_jt_trend_v1.png",
+  plot   = p_fig3c_revised,
+  width  = 12  * 0.7,   # narrower without 5th panel
+  height = 5.5 * 0.7,
+  units  = "in",
+  dpi    = 600
+)
+
+```
+
+# # # # # # # # # Final form
+# Fig 3c v2 and Fig S28 v2 (state-filtered JT beeswarms, two-family BH correction)
+```{r}
+# ═══════════════════════════════════════════════════════════════════════════════
+# Build an all-state trend table covering every merged mnemonic.
+# Used as the source for non-enhancer states. Enhancer states continue to
+# use the existing enh_trend_tbl from the v1 chunks above.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+all_state_trend_tbl <-
+  modality_relevant_fractions %>%
+  filter(file_key %>% str_detect("_great_")) %>%
+  mutate(
+    celltype = str_split_i(modality, "_", 1),
+    enh_mark = str_split_i(modality, "_", 2)
+  ) %>%
+  filter(celltype %in% vector_celltypes) %>%
+  inner_join(all_merge_map, by = "enh_mark") %>%
+  group_by(file_key, celltype, enh_merged) %>%
+  summarize(
+    n_total_sig    = sum(n_total_sig, na.rm = TRUE),
+    n_relevant_sig = sum(n_relevant_sig, na.rm = TRUE),
+    .groups        = "drop"
+  ) %>%
+  complete(
+    file_key,
+    celltype   = vector_celltypes,
+    enh_merged = all_merged_levels,
+    fill       = list(n_total_sig = 0, n_relevant_sig = 0)
+  ) %>%
+  mutate(
+    frac = if_else(n_total_sig > 0, n_relevant_sig / n_total_sig, 0),
+    bin = case_when(
+      str_detect(file_key, "high")     ~ "high",
+      str_detect(file_key, "moderate") ~ "moderate",
+      str_detect(file_key, "low")      ~ "low",
+      str_detect(file_key, "stable")   ~ "stable"
+    ),
+    bin_rank = case_when(
+      bin == "high"     ~ 1L,
+      bin == "moderate" ~ 2L,
+      bin == "low"      ~ 3L,
+      bin == "stable"   ~ 4L
+    ),
+    bin = factor(bin, levels = c("high", "moderate", "low", "stable"))
+  )
+```
+
+
+```{r}
+# ═══════════════════════════════════════════════════════════════════════════════
+# Non-enhancer JT trend tests, BH-corrected within the non-enhancer family.
+# Includes Quies in the BH correction set even though it will be rendered
+# in Fig 3c v2; this keeps the correction scope honest while letting the
+# v1-style enhancer correction (jt_results) handle EnhA and EnhWk.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+nonenh_states <-
+  intersect(
+    c("TssA", "TssFlnk", "TssFlnkU", "TssFlnkD",
+      "Tx", "TxWk",
+      "ZNF.Rpts", "Het",
+      "TssBiv", "ReprPC", "ReprPCWk", "Quies"),
+    all_merged_levels
+  )
+
+nonenh_trend_tbl <-
+  all_state_trend_tbl %>%
+  filter(enh_merged %in% nonenh_states)
+
+jt_results_nonenh <-
+  nonenh_trend_tbl %>%
+  group_by(enh_merged) %>%
+  group_modify(function(.x, .y) {
+    .x <- .x %>% arrange(bin_rank)
+    jt_out <- JonckheereTerpstraTest(
+      x     = .x$frac,
+      g     = factor(.x$bin_rank, ordered = TRUE),
+      nperm = 10000
+    )
+    tibble(
+      n_obs        = nrow(.x),
+      jt_stat      = jt_out$statistic,
+      p_value      = jt_out$p.value,
+      spearman_rho = cor(.x$bin_rank, .x$frac, method = "spearman")
+    )
+  }) %>%
+  ungroup() %>%
+  mutate(
+    p_adj = p.adjust(p_value, method = "BH"),
+    significance = case_when(
+      p_adj < 0.001 ~ "***",
+      p_adj < 0.01  ~ "**",
+      p_adj < 0.05  ~ "*",
+      TRUE          ~ "ns"
+    ),
+    direction = case_when(
+      spearman_rho > 0 ~ "increases with stability",
+      spearman_rho < 0 ~ "decreases with stability",
+      TRUE             ~ "no trend"
+    )
+  )
+
+# message("Non-enhancer JT trend tests (BH-corrected within non-enhancer family):")
+# print(jt_results_nonenh)
+# 
+# message("Enhancer JT trend tests (inherited from v1, BH-corrected within enhancer family):")
+# print(jt_results)
+```
+
+
+```{r}
+# ═══════════════════════════════════════════════════════════════════════════════
+# Helper: JT-annotated beeswarm matching the Fig 3c v1 style.
+# y_tick_offset / y_bar_offset / y_star_offset are exposed per-call so each
+# figure can tune bracket-to-data and bracket-to-label spacing independently.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+build_jt_beeswarm_v2 <-
+  function(trend_tbl_subset,
+           jt_tbl_subset,
+           state_levels,
+           facet_nrow = NULL,
+           facet_ncol = NULL,
+           beeswarm_cex  = 3,
+           beeswarm_size = 2.5,
+           jt_label_size = 3.5,
+           y_tick_offset = 0.005,
+           y_bar_offset  = 0.008,
+           y_star_offset = 0.016) {
+
+    point_tbl <-
+      trend_tbl_subset %>%
+      mutate(
+        bin        = factor(bin, levels = c("high", "moderate", "low", "stable")),
+        enh_merged = factor(enh_merged, levels = state_levels),
+        celltype   = factor(celltype, levels = vector_celltypes)
+      )
+
+    anno_tbl <-
+      jt_tbl_subset %>%
+      mutate(enh_merged = factor(enh_merged, levels = state_levels)) %>%
+      left_join(
+        point_tbl %>%
+          group_by(enh_merged) %>%
+          summarize(y_max = max(frac, na.rm = TRUE), .groups = "drop"),
+        by = "enh_merged"
+      ) %>%
+      mutate(
+        y_tick = y_max + y_tick_offset,
+        y_bar  = y_max + y_bar_offset,
+        y_star = y_max + y_star_offset,
+        label  = if_else(p_adj < 0.05, "*", "NS.")
+      )
+
+    facet_args <- list(facets = vars(enh_merged))
+    if (!is.null(facet_nrow)) facet_args$nrow <- facet_nrow
+    if (!is.null(facet_ncol)) facet_args$ncol <- facet_ncol
+
+    ggplot(point_tbl, aes(x = bin, y = frac)) +
+      stat_summary(
+        fun       = mean,
+        geom      = "crossbar",
+        width     = 0.4,
+        linewidth = 0.4,
+        color     = "black",
+        alpha     = 0.6
+      ) +
+      ggbeeswarm::geom_beeswarm(
+        aes(color = celltype),
+        cex   = beeswarm_cex,
+        size  = beeswarm_size,
+        alpha = 0.85
+      ) +
+      geom_segment(
+        data        = anno_tbl,
+        aes(x = 1, xend = 4, y = y_bar, yend = y_bar),
+        linewidth   = 0.5,
+        color       = "black",
+        inherit.aes = FALSE
+      ) +
+      geom_segment(
+        data        = anno_tbl,
+        aes(x = 1, xend = 1, y = y_tick, yend = y_bar),
+        linewidth   = 0.5,
+        color       = "black",
+        inherit.aes = FALSE
+      ) +
+      geom_segment(
+        data        = anno_tbl,
+        aes(x = 4, xend = 4, y = y_tick, yend = y_bar),
+        linewidth   = 0.5,
+        color       = "black",
+        inherit.aes = FALSE
+      ) +
+      geom_text(
+        data        = anno_tbl,
+        aes(x = 2.5, y = y_star, label = label),
+        size        = jt_label_size,
+        inherit.aes = FALSE
+      ) +
+      do.call(facet_wrap, facet_args) +
+      scale_color_manual(values = vector_celltype_colors) +
+      scale_y_continuous(
+        labels = scales::percent,
+        limits = c(0, NA),
+        expand = expansion(mult = c(0.05, 0.08))
+      ) +
+      theme_bw() +
+      theme(
+        panel.grid.major = element_blank(),
+        panel.grid.minor = element_blank(),
+        legend.position  = "right",
+        axis.text.x      = element_text(angle = 45, hjust = 1)
+      ) +
+      labs(
+        x     = "chromatin state variability category",
+        y     = "% of significant Reactome terms\nmatching mammary keywords",
+        color = "cell type"
+      )
+  }
+```
+
+
+```{r}
+# ═══════════════════════════════════════════════════════════════════════════════
+# Fig 3c v2: all four enhancer-class states (EnhA, EnhWk, EnhG, EnhBiv).
+# All sourced from the enhancer BH correction family (jt_results).
+# ═══════════════════════════════════════════════════════════════════════════════
+
+fig3c_v2_states <- c("EnhA", "EnhWk", "EnhG", "EnhBiv")
+
+fig3c_v2_trend_tbl <-
+  enh_trend_tbl %>%
+  filter(enh_merged %in% fig3c_v2_states)
+
+fig3c_v2_jt <-
+  jt_results %>%
+  filter(enh_merged %in% fig3c_v2_states)
+
+p_fig3c_v2 <-
+  build_jt_beeswarm_v2(
+    trend_tbl_subset = fig3c_v2_trend_tbl,
+    jt_tbl_subset    = fig3c_v2_jt,
+    state_levels     = fig3c_v2_states,
+    facet_nrow       = 1,
+    y_tick_offset    = 0.008,
+    y_bar_offset     = 0.012,
+    y_star_offset    = 0.024
+  )
+
+ggsave(
+  "plots/fig3c_v2_jt_beeswarm_enhancer_states.png",
+  plot   = p_fig3c_v2,
+  width  = 12  * 0.75,
+  height = 5.5 * 0.55,
+  units  = "in",
+  dpi    = 600
+)
+```
+
+
+```{r}
+# ═══════════════════════════════════════════════════════════════════════════════
+# Supplementary figure v2: all non-enhancer mnemonics (TSS-class, Tx-class,
+# Het/ZNF, bivalent/repressive, Quies). All sourced from the non-enhancer BH
+# correction family (jt_results_nonenh).
+# ═══════════════════════════════════════════════════════════════════════════════
+
+figs28_v2_render_states <- nonenh_states
+
+figs28_v2_trend_tbl <-
+  all_state_trend_tbl %>%
+  filter(enh_merged %in% figs28_v2_render_states)
+
+figs28_v2_jt <-
+  jt_results_nonenh %>%
+  filter(enh_merged %in% figs28_v2_render_states)
+
+p_figs28_v2 <-
+  build_jt_beeswarm_v2(
+    trend_tbl_subset = figs28_v2_trend_tbl,
+    jt_tbl_subset    = figs28_v2_jt,
+    state_levels     = figs28_v2_render_states,
+    facet_ncol       = 4,
+    beeswarm_cex     = 2.5,
+    beeswarm_size    = 2.0,
+    jt_label_size    = 3.0,
+    y_tick_offset    = 0.008,
+    y_bar_offset     = 0.010,
+    y_star_offset    = 0.018
+  )
+
+ggsave(
+  "plots/figs28_v2_jt_beeswarm_nonenhancer_states.png",
+  plot   = p_figs28_v2,
+  width  = 14 * 0.75,
+  height = 11 * 0.75,
+  units  = "in",
+  dpi    = 600
+)
+```
+
+
+```{r}
+# ═══════════════════════════════════════════════════════════════════════════════
+# xlsx exports for Results paragraph drafting
+# ═══════════════════════════════════════════════════════════════════════════════
+
+list(
+  enh_trend_tbl        = enh_trend_tbl,
+  jt_results_enh       = jt_results,
+  nonenh_trend_tbl     = nonenh_trend_tbl,
+  jt_results_nonenh    = jt_results_nonenh,
+  fig3c_v2_trend_tbl   = fig3c_v2_trend_tbl,
+  fig3c_v2_jt          = fig3c_v2_jt,
+  figs28_v2_trend_tbl  = figs28_v2_trend_tbl,
+  figs28_v2_jt         = figs28_v2_jt
+) %>%
+  writexl::write_xlsx("output/fig3c_v2_figs28_v2_jt_summary.xlsx")
+
+bin_summary_all_state <-
+  all_state_trend_tbl %>%
+  group_by(enh_merged, bin) %>%
+  summarize(
+    mean_frac = mean(frac),
+    sd_frac   = sd(frac),
+    .groups   = "drop"
+  )
+
+bin_summary_all_state %>%
+  writexl::write_xlsx("output/fig3c_v2_figs28_v2_bin_summary.xlsx")
+```

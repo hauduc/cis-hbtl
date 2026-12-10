@@ -1,0 +1,1033 @@
+---
+title: "R Notebook"
+output:
+  html_document:
+    self_contained: false
+knit: (function(input, ...) rmarkdown::render(input, output_dir = tempdir()))
+---
+
+# Load libraries and set constants
+```{r}
+# Load constants
+suppressWarnings(suppressMessages(suppressPackageStartupMessages(source("00_setup.R"))))
+
+```
+
+# Read in objects
+```{r}
+# # ba_whole_genome_anno_chr_all
+# Read in segments_gr_labeled
+segments_gr_labeled <- readRDS("objects/segments_gr_labeled.RDS")
+
+# Get state levels
+epiatlas_state_levels <-
+  segments_gr_labeled %>%
+  map(function(gr) unique(gr$state)) %>%
+  unlist() %>%
+  unique() %>%
+  sort()
+
+# Get colnames-safe version
+epiatlas_state_levels_safe <-
+  epiatlas_state_levels %>% 
+  str_replace_all("/", ".")
+
+# Ordered
+epiatlas_state_levels_ordered <- 
+  c("TssA",
+    "TssFlnk",
+    "TssFlnkU",
+    "TssFlnkD",
+    "Tx",
+    "TxWk",
+    "EnhG1",
+    "EnhG2",
+    "EnhA1",
+    "EnhA2",
+    "EnhWk",
+    "ZNF/Rpts",
+    "Het",
+    "TssBiv",
+    "EnhBiv",
+    "ReprPC",
+    "ReprPCWk",
+    "Quies")
+
+# Set colnames
+ccre_colnames <- 
+  c("chrom",
+    "chromStart",
+    "chromEnd",
+    "name",
+    "score",
+    "strand",
+    "thickStart",
+    "thickEnd",
+    "reserved",
+    "cCRE_class",
+    "DNase_maxZ",
+    "H3K4me3_maxZ",
+    "H3K27ac_maxZ",
+    "CTCF_maxZ")
+
+# Read in full bed
+ccre <- 
+  read_tsv("data/cCRE_v4/encodeCcreRegistry.bed", col_names = ccre_colnames, show_col_types = FALSE) %>%
+  mutate(seqnames = chrom,
+         start    = chromStart + 1,
+         end      = chromEnd,
+         strand   = "*",
+         .before = 1) %>%
+  select(-chrom, -chromStart, -chromEnd) %>%
+  as_granges() %>%
+  { seqlevels(.) <- seqlevels(BSgenome.Hsapiens.UCSC.hg38); . } %>%
+  { seqinfo(.)   <- seqinfo(BSgenome.Hsapiens.UCSC.hg38);   . } %>%
+  keepSeqlevels(const_canonical_chromosomes, pruning.mode = "coarse") %>%
+  mutate(ccre_width = width(.)) %>%
+  mutate(ccre_id    = name,
+         ccre_class = cCRE_class)
+
+# Get enhancer cCRE classes
+enhancer_ccre_classes <-
+  c("Distal enhancer",
+    "Proximal enhancer")
+
+# restrict to enhancer-class cCREs for the segment→enhancer-cCRE overlap classification task
+ccre_enh <-
+  ccre %>%
+  filter(ccre_class %in% enhancer_ccre_classes)
+
+```
+
+# Get EpiAtlas segmentation data
+```{r}
+ihec_epiatlas_meta <- 
+  read_excel("data/IHEC_sample_metadata_harmonization.v2.0_extended.xlsx")
+
+# Look at CD4+ and CD8+ cells
+# CD4
+epiatlas_cd4_tcells <-
+  ihec_epiatlas_meta %>%
+  filter(harmonized_sample_label %>% str_detect(pattern = "T-Cell Naive CD4 Helper")) %>%
+  slice(c(1, 105:107, 109:110, 113:114))
+
+# CD8
+epiatlas_cd8_tcells <-
+  ihec_epiatlas_meta %>%
+  filter(harmonized_sample_label %>% str_detect(pattern = "T-Cell Naive CD8 Helper")) %>%
+  slice(c(1:6, 8:9))
+
+# Combined
+epiatlas_tcells <-
+  bind_rows(epiatlas_cd4_tcells, 
+            epiatlas_cd8_tcells)
+
+# Get GRanges
+segments_tcells <-
+  map(seq_len(nrow(epiatlas_tcells)), function(i) {
+    
+    current_epirr <- epiatlas_tcells$EpiRR[i]
+    
+    read_bed(str_c("/projects/sftp/IHEC/post_processed_data/per_epigenome_ChromHMM/BED/", current_epirr, "_18_ChromHMM.bed.gz"),
+             genome_info = "hg38") %>%
+      keepSeqlevels(const_canonical_chromosomes, pruning.mode = "coarse") %>%
+      GenomicRanges::sort() %>%
+      mutate(state = name %>% str_remove("^\\d+_")) %>%
+      select(-name)
+    
+  }) %>% set_names(str_c(epiatlas_tcells$EpiRR, "__", epiatlas_tcells$harmonized_sample_label))
+
+```
+
+# Reconfigure segments_gr_labelled
+```{r}
+# One-line comment: fast per-cell-type state-count GRanges using one disjoin + one overlaps + tabulation.
+celltype_state_count_gr_list_fast <-
+  function(segments_gr_labeled,
+           state_levels,
+           state_col = "state") {
+    
+    # Set up cell types
+    cell_manifest <-
+      tibble(cell_id = names(segments_gr_labeled)) %>%
+      separate(cell_id,
+               into   = c("individual", "cell_type"),
+               sep    = "__",
+               remove = FALSE)
+    
+    cell_ids_by_type <- 
+      split(cell_manifest$cell_id, 
+            cell_manifest$cell_type)
+    
+    # Apply pivoting operation on all objects within a cell type category
+    imap(cell_ids_by_type, function(cell_ids, cell_type) {
+      
+      # Collect this cell type’s individuals and restrict to canonical chromosomes
+      gr_list <-
+        map(cell_ids, function(id) segments_gr_labeled[[id]]) %>%
+        set_names(cell_manifest$individual[match(cell_ids, cell_manifest$cell_id)]) %>%
+        map(function(gr) gr[seqnames(gr) %in% const_canonical_chromosomes])
+      
+      # Pool all segments with individual + state metadata
+      pooled_gr <-
+        gr_list %>%
+        imap(function(gr, individual) {
+          mcols(gr)$individual <- individual
+          gr
+        }) %>%
+        GenomicRanges::GRangesList() %>%
+        unlist(use.names = FALSE) %>%
+        GenomeInfoDb::sortSeqlevels() %>%
+        GenomicRanges::sort()
+      
+      # Atomic intervals induced by all boundaries
+      atomic_gr <-
+        GenomicRanges::disjoin(pooled_gr) %>%
+        GenomicRanges::sort()
+      
+      # Overlap atomic intervals to pooled segments
+      hits <- GenomicRanges::findOverlaps(atomic_gr, pooled_gr)
+      
+      hit_tbl <-
+        tibble(i = S4Vectors::queryHits(hits),
+               j = S4Vectors::subjectHits(hits)) %>%
+        mutate(individual = as.character(mcols(pooled_gr)$individual[j]),
+               state      = as.character(mcols(pooled_gr)[[state_col]][j])) %>%
+        select(i, individual, state)
+      
+      # Enforce one call per (interval, individual)
+      hit_unique <-
+        hit_tbl %>%
+        group_by(i, individual) %>%
+        summarize(state = state[1], .groups = "drop")
+      
+      # Count individuals per (interval, state), then widen to a dense integer matrix
+      counts_mat <-
+        hit_unique %>%
+        count(i, state, name = "n") %>%
+        complete(i     = seq_len(length(atomic_gr)),
+                 state = state_levels,
+                 fill  = list(n = 0L)) %>%
+        mutate(state = factor(state, levels = state_levels)) %>%
+        arrange(i, state) %>%
+        select(i, state, n) %>%
+        pivot_wider(names_from  = state,
+                    values_from = n) %>%
+        select(-i) %>%
+        as.data.frame(check.names = FALSE) %>%
+        as.matrix()
+      
+      # Attach counts as metadata columns (keeps exact column names like "ZNF/Rpts")
+      S4Vectors::mcols(atomic_gr) <-
+        S4Vectors::DataFrame(as.data.frame(counts_mat,
+                                           check.names = FALSE))
+      
+      atomic_gr
+    })
+  }
+
+```
+
+# Run
+```{r}
+# Run function on breast cells
+epiatlas_state_counts <-
+  celltype_state_count_gr_list_fast(segments_gr_labeled = segments_gr_labeled,
+                                    state_levels        = epiatlas_state_levels,
+                                    state_col           = "state")
+
+# Run function on EpiAtlas T cells
+epiatlas_state_counts_tcells <-
+  celltype_state_count_gr_list_fast(segments_gr_labeled = segments_tcells,
+                                    state_levels        = epiatlas_state_levels,
+                                    state_col           = "state")
+
+```
+
+# Compare cCREs with EpiAtlas states
+# Annotate EpiAtlas segments into a tibble labelled with information from enhancer cCREs
+```{r}
+# all cell types
+# Compute state column names once outside the parallel closure
+state_count_cols <- epiatlas_state_levels_safe
+
+# Compute enhancer states
+enhancer_state_cols <-
+  state_count_cols %>%
+  keep(function(x) str_detect(x, regex("^Enh")))
+
+# All cell types
+seg_tbl_ct_anno <-
+  future_map(vector_celltypes, function(current_celltype) {
+
+    # Add a stable segment ID so overlap joins can be aggregated back to the segment level.
+    epiatlas_state_counts_tagged <-
+      epiatlas_state_counts[[current_celltype]] %>%
+      mutate(celltype = current_celltype,
+             seg_id   = seq_along(.))
+
+    # Compute per-segment enhancer penetrance and per-state proportions.
+    seg_tbl <-
+      epiatlas_state_counts_tagged %>%
+      as_tibble() %>%
+      mutate(seg_width         = width,
+             total_n           = rowSums(across(all_of(state_count_cols))),
+             enhancer_n        = rowSums(across(all_of(enhancer_state_cols))),
+             enhancer_prop     = enhancer_n / total_n) %>%
+      mutate(across(all_of(state_count_cols), function(x) { x / total_n }, .names = "{.col}_prop")) %>%
+      select(celltype,
+             seg_id,
+             seqnames,
+             start,
+             end,
+             seg_width,
+             total_n,
+             enhancer_n,
+             all_of(state_count_cols),
+             enhancer_prop,
+             all_of(str_c(state_count_cols, "_prop")))
+
+    # Intersect segments with enhancer cCREs once (keeps seg_id for aggregation).
+    seg_enh_intersect_gr <-
+      join_overlap_intersect(epiatlas_state_counts_tagged, ccre_enh)
+
+    # Compute union bp coverage of enhancer cCRE intersections per segment (avoids double-counting overlap).
+    seg_enh_cov_tbl <-
+      seg_enh_intersect_gr %>%
+      as_tibble() %>%
+      group_by(seg_id) %>%
+      summarize(
+        enh_ccre_coverage_bp = {
+
+          ir <- IRanges::IRanges(start = start, end = end)
+          sum(IRanges::width(IRanges::reduce(ir)))
+
+        }, .groups = "drop")
+
+    # Summarize enhancer-cCRE hits and strength stats per segment from raw intersect rows.
+    seg_enh_stats_tbl <-
+      seg_enh_intersect_gr %>%
+      as_tibble() %>%
+      group_by(seg_id) %>%
+      summarize(overlaps_enh_ccre  = TRUE,
+                n_enh_ccre_hits    = n_distinct(ccre_id),
+                max_DNase_maxZ     = max(DNase_maxZ, na.rm = TRUE),
+                wmean_DNase_maxZ   = weighted.mean(DNase_maxZ, w = width, na.rm = TRUE),
+                max_H3K4me3_maxZ   = max(H3K4me3_maxZ, na.rm = TRUE),
+                wmean_H3K4me3_maxZ = weighted.mean(H3K4me3_maxZ, w = width, na.rm = TRUE),
+                max_H3K27ac_maxZ   = max(H3K27ac_maxZ, na.rm = TRUE),
+                wmean_H3K27ac_maxZ = weighted.mean(H3K27ac_maxZ, w = width, na.rm = TRUE),
+                max_CTCF_maxZ      = max(CTCF_maxZ, na.rm = TRUE),
+                wmean_CTCF_maxZ    = weighted.mean(CTCF_maxZ, w = width, na.rm = TRUE),
+                .groups            = "drop")
+
+    # Merge coverage + strength summaries and compute coverage fraction of the full segment.
+    seg_enh_olap_tbl <-
+      seg_enh_stats_tbl %>%
+      left_join(seg_enh_cov_tbl, by = "seg_id")
+
+    # Assemble the segment-level modeling table with overlap labels + enhancer cCRE coverage fraction.
+    seg_tbl_anno <-
+      seg_tbl %>%
+      left_join(seg_enh_olap_tbl, by = "seg_id") %>%
+      mutate(overlaps_enh_ccre      = replace_na(overlaps_enh_ccre, FALSE),
+             enh_ccre_coverage_bp   = replace_na(enh_ccre_coverage_bp, 0L),
+             enh_ccre_coverage_frac = enh_ccre_coverage_bp / seg_width) %>%
+      relocate(enh_ccre_coverage_bp,   .after = overlaps_enh_ccre) %>%
+      relocate(enh_ccre_coverage_frac, .after = enh_ccre_coverage_bp)
+
+    # Return
+    seg_tbl_anno
+
+  }, .options = my_furrr_opts) %>% bind_rows()
+
+# Repeat for T cells
+seg_tbl_ct_anno_tcells <-
+  future_map(names(epiatlas_state_counts_tcells), function(current_celltype) {
+
+    # Add a stable segment ID so overlap joins can be aggregated back to the segment level.
+    epiatlas_state_counts_tagged <-
+      epiatlas_state_counts_tcells[[current_celltype]] %>%
+      mutate(celltype = current_celltype,
+             seg_id   = seq_along(.))
+
+    # Compute per-segment enhancer penetrance and per-state proportions.
+    seg_tbl <-
+      epiatlas_state_counts_tagged %>%
+      as_tibble() %>%
+      mutate(seg_width         = width,
+             total_n           = rowSums(across(all_of(state_count_cols))),
+             enhancer_n        = rowSums(across(all_of(enhancer_state_cols))),
+             enhancer_prop     = enhancer_n / total_n) %>%
+      mutate(across(all_of(state_count_cols), function(x) { x / total_n }, .names = "{.col}_prop")) %>%
+      select(celltype,
+             seg_id,
+             seqnames,
+             start,
+             end,
+             seg_width,
+             total_n,
+             enhancer_n,
+             all_of(state_count_cols),
+             enhancer_prop,
+             all_of(str_c(state_count_cols, "_prop")))
+
+    # Intersect segments with enhancer cCREs once (keeps seg_id for aggregation).
+    seg_enh_intersect_gr <-
+      join_overlap_intersect(epiatlas_state_counts_tagged, ccre_enh)
+
+    # Compute union bp coverage of enhancer cCRE intersections per segment (avoids double-counting overlap).
+    seg_enh_cov_tbl <-
+      seg_enh_intersect_gr %>%
+      as_tibble() %>%
+      group_by(seg_id) %>%
+      summarize(
+        enh_ccre_coverage_bp = {
+
+          ir <- IRanges::IRanges(start = start, end = end)
+          sum(IRanges::width(IRanges::reduce(ir)))
+
+        }, .groups = "drop")
+
+    # Summarize enhancer-cCRE hits and strength stats per segment from raw intersect rows.
+    seg_enh_stats_tbl <-
+      seg_enh_intersect_gr %>%
+      as_tibble() %>%
+      group_by(seg_id) %>%
+      summarize(overlaps_enh_ccre  = TRUE,
+                n_enh_ccre_hits    = n_distinct(ccre_id),
+                max_DNase_maxZ     = max(DNase_maxZ, na.rm = TRUE),
+                wmean_DNase_maxZ   = weighted.mean(DNase_maxZ, w = width, na.rm = TRUE),
+                max_H3K4me3_maxZ   = max(H3K4me3_maxZ, na.rm = TRUE),
+                wmean_H3K4me3_maxZ = weighted.mean(H3K4me3_maxZ, w = width, na.rm = TRUE),
+                max_H3K27ac_maxZ   = max(H3K27ac_maxZ, na.rm = TRUE),
+                wmean_H3K27ac_maxZ = weighted.mean(H3K27ac_maxZ, w = width, na.rm = TRUE),
+                max_CTCF_maxZ      = max(CTCF_maxZ, na.rm = TRUE),
+                wmean_CTCF_maxZ    = weighted.mean(CTCF_maxZ, w = width, na.rm = TRUE),
+                .groups            = "drop")
+
+    # Merge coverage + strength summaries and compute coverage fraction of the full segment.
+    seg_enh_olap_tbl <-
+      seg_enh_stats_tbl %>%
+      left_join(seg_enh_cov_tbl, by = "seg_id")
+
+    # Assemble the segment-level modeling table with overlap labels + enhancer cCRE coverage fraction.
+    seg_tbl_anno <-
+      seg_tbl %>%
+      left_join(seg_enh_olap_tbl, by = "seg_id") %>%
+      mutate(overlaps_enh_ccre      = replace_na(overlaps_enh_ccre, FALSE),
+             enh_ccre_coverage_bp   = replace_na(enh_ccre_coverage_bp, 0L),
+             enh_ccre_coverage_frac = enh_ccre_coverage_bp / seg_width) %>%
+      relocate(enh_ccre_coverage_bp,   .after = overlaps_enh_ccre) %>%
+      relocate(enh_ccre_coverage_frac, .after = enh_ccre_coverage_bp)
+
+    # Return
+    seg_tbl_anno
+
+  }, .options = my_furrr_opts) %>% bind_rows()
+
+```
+
+```{r}
+# Function to convert proportion to variability name
+prop_to_cat <-
+  function(x) {
+    
+    case_when((x == 0)               ~ "not present",
+              (x > 0.00 & x <= 0.25) ~ "high",
+              (x > 0.25 & x <= 0.50) ~ "moderate",
+              (x > 0.50 & x <= 0.75) ~ "low",
+              (x > 0.75 & x <= 1.00) ~ "stable") %>% 
+      factor(levels = 
+               c("not present", 
+                 "high", 
+                 "moderate", 
+                 "low", 
+                 "stable"))
+  }
+
+# Combine and prep
+seg_tbl_ct_anno_comb <-
+  bind_rows(seg_tbl_ct_anno, seg_tbl_ct_anno_tcells) %>%
+  mutate(celltype = celltype %>% factor(levels = c(vector_celltypes, names(epiatlas_state_counts_tcells)))) %>%
+  mutate(celltype = celltype %>% fct_recode("CD4+ T cell" = "T-Cell Naive CD4 Helper", 
+                                            "CD8+ T cell" = "T-Cell Naive CD8 Helper")) %>%
+  mutate(across(ends_with("_prop"), function(x) prop_to_cat(x), .names = "{sub('_prop$', '_cat', .col)}"), 
+         .before = overlaps_enh_ccre)
+```
+
+# Test correlations
+```{r}
+# # logistic model for P(segment overlaps an enhancer cCRE) using enhancer penetrance as the predictor
+# seg_glm_prop <-
+#   glm(overlaps_enh_ccre ~ enhancer_prop + log10(seg_width),
+#       family = binomial(),
+#       data   = seg_tbl_ct_anno)
+# 
+# seg_glm_prop_or_tbl <-
+#   tidy(seg_glm_prop) %>%
+#   mutate(odds_ratio = exp(estimate),
+#          conf_low   = exp(estimate - 1.96 * std.error),
+#          conf_high  = exp(estimate + 1.96 * std.error))
+# 
+# # among overlapping segments, test whether higher enhancer penetrance predicts stronger enhancer cCREs
+# seg_enh_only_tbl <-
+#   seg_tbl_ct_anno %>%
+#   filter(overlaps_enh_ccre)
+# 
+# h3k27ac_cor <-
+#   cor.test(seg_enh_only_tbl$enhancer_prop,
+#            seg_enh_only_tbl$max_H3K27ac_maxZ,
+#            method = "spearman",
+#            exact  = FALSE)
+# 
+# # Plot
+# # visualize how enhancer penetrance relates to enhancer-cCRE overlap probability
+# p_prob <-
+#   seg_tbl_ct_anno %>%
+#   ggplot(aes(x = enhancer_prop, y = as.numeric(overlaps_enh_ccre))) +
+#   geom_jitter(height = 0.05, width = 0, alpha = 0.15, size = 0.8) +
+#   geom_smooth(method      = "glm",
+#               method.args = list(family = "binomial"),
+#               se          = TRUE) +
+#   scale_y_continuous(breaks = c(0, 1),
+#                      labels = c("no", "yes")) +
+#   facet_grid(cols = vars(celltype)) +
+#   theme_bw() +
+#   labs(x = "proportion of individuals with enhancer chromatin state at segment",
+#        y = "segment overlaps enhancer cCRE")
+# 
+# ggsave("plots/segment enhancer_prop vs enhancer_cCRE overlap probability.png",
+#        plot   = p_prob,
+#        units  = "in",
+#        width  = 10,
+#        height = 4,
+#        dpi    = 600)
+# 
+# # Model
+# seg_tbl_ct_anno %>%
+#   glm(overlaps_enh_ccre ~ enhancer_prop + log10(seg_width),
+#       family = binomial(),
+#       data   = .) %>%
+#   tidy()
+# 
+# # odds ratio of intersecting given an additional individual
+# exp((1/8) * coef(seg_glm_prop)[["enhancer_prop"]])
+# 
+# # compare enhancer_prop distributions for segments that do vs don’t overlap enhancer cCREs
+# p_box <-
+#   seg_tbl_ct_anno %>%
+#   ggplot(aes(x = overlaps_enh_ccre,
+#              y = enhancer_prop)) +
+#   geom_boxplot(outlier.alpha = 0.2) +
+#   facet_grid(cols = vars(celltype)) +
+#   theme_bw() +
+#   labs(x = "segment overlaps enhancer cCRE",
+#        y = "proportion of individuals with enhancer chromatin state at segment")
+# 
+# ggsave("plots/segment enhancer_prop by enhancer_cCRE overlap.png",
+#        plot   = p_box,
+#        units  = "in",
+#        width  = 8,
+#        height = 4,
+#        dpi    = 600)
+# 
+# # among overlapping segments, show whether enhancer penetrance tracks enhancer cCRE strength
+# p_strength <-
+#   seg_enh_only_tbl %>%
+#   ggplot(aes(x = enhancer_prop, y = max_H3K27ac_maxZ)) +
+#   geom_point(alpha = 0.35, size = 1.2) +
+#   geom_boxplot() +
+#   geom_smooth(method = "lm", se = TRUE) +
+#   facet_grid(cols = vars(celltype)) +
+#   theme_bw() +
+#   labs(x = "proportion of individuals with enhancer chromatin state at segment",
+#        y = "max H3K27ac Z of overlapping enhancer cCRE")
+# 
+# ggsave("plots/segment enhancer_prop vs enhancer_cCRE H3K27ac_maxZ.png",
+#        plot   = p_strength,
+#        units  = "in",
+#        width  = 14,
+#        height = 5,
+#        dpi    = 600)
+# 
+# # fit the same linear model used by geom_smooth(method = "lm")
+# seg_enh_only_tbl %>%
+#   lm(max_H3K27ac_maxZ ~ enhancer_prop, data = .) %>%
+#   tidy()
+# 
+# h3k27ac_cor %>% tidy()
+
+```
+
+# Meeting feedback
+<!-- In response to a reviewer request regarding integration across multiple histone mods, you performed a comparison of chromHMM states within and across cell types; -->
+<!-- The degree of variation across and within cell types was surprisingly similar - did you quantify this? -->
+<!-- You were to look at another IHEC cell type; CD4 vs. CD8 T-cells for example, to see if this variation is generalizeable and/or elevated in specific cell types -->
+
+<!-- To segregate stable vs. Variable, within cell type enhancers, you have processed the CRE V4 set. -->
+<!-- Generate a comparison of CRE overlap between 8/8 and 1-2/8 enhancer states.  Plot Z scores for each overlap. -->
+<!-- For both groups, examine the overlap feature set; -->
+<!-- What genes are they associated with, are they associated with individual/cell-type specific expression -->
+<!-- What TFs are enriched in the overlap? -->
+<!-- Any patterns in the gene set? -->
+
+```{r}
+# Get wmean colnames
+wmean_cols <-
+  seg_tbl_ct_anno_comb %>% 
+  colnames() %>% 
+  keep(function(x) str_detect(x, "^wmean_"))
+
+# Get proportion colnames
+cat_cols <-
+  seg_tbl_ct_anno_comb %>% 
+  colnames() %>% 
+  keep(function(x) str_detect(x, "_cat$"))
+
+# Make cols manifest
+cols_manifest <- expand_grid(cat_cols, wmean_cols)
+
+```
+
+# Plot
+```{r}
+# plot
+map(seq_len(nrow(cols_manifest)), function(i) {
+  
+  # Get current variables
+  current_cat_col   <- cols_manifest$cat_cols[i]
+  current_wmean_col <- cols_manifest$wmean_cols[i]
+
+  ### BREAST CELL TYPES
+  
+  # Get current cols — filter both conditions up front, then drop empty levels
+  # so that x_levels, cor_tbl, and facet_wrap all share the same level set
+  plot_tbl <-
+    seg_tbl_ct_anno_comb %>%
+    filter(overlaps_enh_ccre == TRUE,
+           celltype %in% vector_celltypes) %>%
+    droplevels() %>%
+    mutate(.x_cat = .data[[current_cat_col]],
+           .y_val = .data[[current_wmean_col]])
+
+  # Get categories — now only levels present in the filtered data
+  x_levels <- levels(plot_tbl$.x_cat)
+
+  # Get correlations tbl
+  cor_tbl <-
+    plot_tbl %>%
+    group_by(celltype) %>%
+    summarize(p =
+                if (n_distinct(.x_cat) < 2) {
+                  NA_real_
+                } else {
+                  DescTools::JonckheereTerpstraTest(x           = .y_val,
+                                                    g           = .x_cat,
+                                                    alternative = "increasing")$p.value
+                },
+              ymin = suppressWarnings(min(.y_val, na.rm = TRUE)),
+              ymax = suppressWarnings(max(.y_val, na.rm = TRUE)),
+              .groups = "drop") %>%
+    mutate(yspan = if_else(is.finite(ymax - ymin), ymax - ymin, NA_real_),
+           yspan = if_else(is.na(yspan) | yspan == 0, 1, yspan),
+           xmin  = x_levels[[1]],
+           xmax  = x_levels[[length(x_levels)]],
+           y_position  = ymax + 0.06 * yspan,
+           annotations = p_to_stars(p)) %>%
+    filter(is.finite(y_position))
+
+  # Compute per-celltype y ceiling; coerce xmin back to factor with correct level order
+  # so geom_blank() does not disturb the x axis ordering
+  y_expand_tbl <-
+    cor_tbl %>%
+    mutate(y_ceil = y_position + 0.15 * yspan,
+           xmin   = factor(xmin, levels = x_levels))
+
+  # Plot
+  p <-
+    plot_tbl %>%
+    ggplot(aes(x = .x_cat, y = .y_val)) +
+    geom_blank(data        = y_expand_tbl,
+               aes(x       = xmin,
+                   y       = y_ceil),
+               inherit.aes = FALSE) +
+    geom_boxplot() +
+    ggsignif::geom_signif(data            = cor_tbl,
+                          aes(xmin        = xmin,
+                              xmax        = xmax,
+                              y_position  = y_position,
+                              annotations = annotations),
+                          inherit.aes = FALSE,
+                          manual      = TRUE,
+                          tip_length  = 0.01,
+                          textsize    = 3) +
+    facet_wrap(facets = vars(celltype), nrow = 2) +
+    theme_bw() +
+    theme(axis.text.x = element_text(angle = 45,
+                                     hjust = 1),
+          panel.grid.major.x = element_blank(),
+          panel.grid.minor.x = element_blank()) +
+    labs(title    = str_c("Sample ",
+                          str_remove_all(current_cat_col, "_cat$"),
+                          " variability vs. ",
+                          str_remove_all(current_wmean_col, "^wmean_|_maxZ$"),
+                          " max Z"),
+         subtitle = "Jonckheere's trend test",
+         x        = str_c("variability in EpiAtlas ",
+                          str_remove_all(current_cat_col, "_cat$"),
+                          " state across samples"),
+         y        = str_c("wmean of overlapping cCRE ",
+                          str_remove_all(current_wmean_col, "^wmean_|_maxZ$"),
+                          " max Z"))
+
+  # Save
+  ggsave(str_c("plots/segment ",
+               str_remove_all(current_cat_col, "_cat$"),
+               " vs enhancer_cCRE ",
+               current_wmean_col,
+               " epiatlas jonck breast cell types.png"),
+         plot   = p,
+         units  = "in",
+         width  = 5,
+         height = 5,
+         dpi    = 600)
+  
+  
+  ### OTHER CELL TYPES
+  
+  # Get current cols — filter both conditions up front, then drop empty levels
+  # so that x_levels, cor_tbl, and facet_wrap all share the same level set
+  plot_tbl <-
+    seg_tbl_ct_anno_comb %>%
+    filter(overlaps_enh_ccre == TRUE,
+           !(celltype %in% vector_celltypes)) %>%
+    droplevels() %>%
+    mutate(.x_cat = .data[[current_cat_col]],
+           .y_val = .data[[current_wmean_col]])
+
+  # Get categories — now only levels present in the filtered data
+  x_levels <- levels(plot_tbl$.x_cat)
+
+  # Get correlations tbl
+  cor_tbl <-
+    plot_tbl %>%
+    group_by(celltype) %>%
+    summarize(p =
+                if (n_distinct(.x_cat) < 2) {
+                  NA_real_
+                } else {
+                  DescTools::JonckheereTerpstraTest(x           = .y_val,
+                                                    g           = .x_cat,
+                                                    alternative = "increasing")$p.value
+                },
+              ymin = suppressWarnings(min(.y_val, na.rm = TRUE)),
+              ymax = suppressWarnings(max(.y_val, na.rm = TRUE)),
+              .groups = "drop") %>%
+    mutate(yspan = if_else(is.finite(ymax - ymin), ymax - ymin, NA_real_),
+           yspan = if_else(is.na(yspan) | yspan == 0, 1, yspan),
+           xmin  = x_levels[[1]],
+           xmax  = x_levels[[length(x_levels)]],
+           y_position  = ymax + 0.06 * yspan,
+           annotations = p_to_stars(p)) %>%
+    filter(is.finite(y_position))
+
+  # Compute per-celltype y ceiling; coerce xmin back to factor with correct level order
+  # so geom_blank() does not disturb the x axis ordering
+  y_expand_tbl <-
+    cor_tbl %>%
+    mutate(y_ceil = y_position + 0.15 * yspan,
+           xmin   = factor(xmin, levels = x_levels))
+
+  # Plot
+  p <-
+    plot_tbl %>%
+    ggplot(aes(x = .x_cat, y = .y_val)) +
+    geom_blank(data        = y_expand_tbl,
+               aes(x       = xmin,
+                   y       = y_ceil),
+               inherit.aes = FALSE) +
+    geom_boxplot() +
+    ggsignif::geom_signif(data            = cor_tbl,
+                          aes(xmin        = xmin,
+                              xmax        = xmax,
+                              y_position  = y_position,
+                              annotations = annotations),
+                          inherit.aes = FALSE,
+                          manual      = TRUE,
+                          tip_length  = 0.01,
+                          textsize    = 3) +
+    facet_wrap(facets = vars(celltype), nrow = 1) +
+    theme_bw() +
+    theme(axis.text.x = element_text(angle = 45,
+                                     hjust = 1),
+          panel.grid.major.x = element_blank(),
+          panel.grid.minor.x = element_blank()) +
+    labs(title    = str_c("Sample ",
+                          str_remove_all(current_cat_col, "_cat$"),
+                          " variability vs. ",
+                          str_remove_all(current_wmean_col, "^wmean_|_maxZ$"),
+                          " max Z"),
+         subtitle = "Jonckheere's trend test",
+         x        = str_c("variability in EpiAtlas ",
+                          str_remove_all(current_cat_col, "_cat$"),
+                          " state across samples"),
+         y        = str_c("wmean of overlapping cCRE ",
+                          str_remove_all(current_wmean_col, "^wmean_|_maxZ$"),
+                          " max Z"))
+
+  # Save
+  ggsave(str_c("plots/segment ",
+               str_remove_all(current_cat_col, "_cat$"),
+               " vs enhancer_cCRE ",
+               current_wmean_col,
+               " epiatlas jonck other cell types.png"),
+         plot   = p,
+         units  = "in",
+         width  = 5,
+         height = 3.5,
+         dpi    = 600)
+})
+
+```
+
+# Look for enrichment
+```{r}
+seg_tbl_enh_cov <-
+  map(cat_cols, function(current_cat_col) {
+    
+    # Tally
+    seg_tbl_ct_anno_comb %>%
+      group_by(celltype, !!sym(current_cat_col)) %>%
+      summarize(enh_ccre_coverage_bp = sum(enh_ccre_coverage_bp), 
+                total_seg_bp = sum(seg_width),
+                .groups = "drop") %>%
+      rename(variability_category = !!sym(current_cat_col)) %>%
+      mutate(enhancer_category = current_cat_col %>% str_remove("_cat$"), .after = celltype) %>%
+      mutate(enh_ccre_not_present_bp = total_seg_bp - enh_ccre_coverage_bp) %>%
+      mutate(fraction_covered_by_ccre = enh_ccre_coverage_bp / total_seg_bp,
+             fraction_not_covered_by_ccre = 1 - fraction_covered_by_ccre) %>%
+      pivot_longer(cols = c(enh_ccre_coverage_bp, 
+                            enh_ccre_not_present_bp, 
+                            total_seg_bp,
+                            fraction_covered_by_ccre,
+                            fraction_not_covered_by_ccre), 
+                   names_to = "measure",
+                   values_to = "value")
+    
+  }) %>% bind_rows()
+
+```
+
+# Plot
+<!-- # TIDY THIS PLOT UP -->
+# ADD AN ADDITIONAL VIEW OF TOTAL_BP FOR CONTEXT
+# DO JACCARD ANALYSIS WITH T CELLS
+# INCLUDE REPORT OF WHICH T CELLS YOU USED
+# RUN RELEVANT TERM ENRICHMENT ANALYSIS ON SEGMENT CATEGORIES
+# ASSEMBLE TOGETHER WITH PREVIOUS PLOTS INTO YOUR NARRATIVE
+
+# Unmerged
+```{r}
+p <-
+  seg_tbl_enh_cov %>%
+  filter(measure == "fraction_covered_by_ccre", 
+         enhancer_category != "enhancer") %>%
+  mutate(enhancer_category = enhancer_category %>% factor(levels = epiatlas_state_levels_ordered)) %>%
+  ggplot(aes(x = variability_category, y = value)) +
+  geom_col() +
+  facet_grid(cols = vars(celltype), rows = vars(enhancer_category)) +
+  scale_y_continuous(limits = c(0,1),
+                     labels = scales::label_percent()) +
+  theme_bw() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  theme(panel.grid.major.x = element_blank(),
+        panel.grid.minor.x = element_blank()) + 
+  labs(x    = "variability in EpiAtlas state across samples",
+       y    = "EpiAtlas state coverage by cCREs")
+
+ggsave("plots/seg tbl enhancer fractional coverage unmerged.png",
+       plot   = p,
+       units  = "in",
+       dpi    = 600,
+       width  = 10,
+       height = 8)
+
+```
+
+# Merged
+```{r}
+p <-
+  seg_tbl_enh_cov %>%
+  filter(measure == "fraction_covered_by_ccre", 
+         enhancer_category == "enhancer") %>%
+  ggplot(aes(x = variability_category, y = value)) +
+  geom_col() +
+  facet_grid(cols = vars(celltype), rows = vars(enhancer_category)) +
+  scale_y_continuous(limits = c(0,1),
+                     labels = scales::label_percent()) +
+  theme_bw() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  theme(panel.grid.major.x = element_blank(),
+        panel.grid.minor.x = element_blank(),
+        panel.grid.major.y = element_blank(),
+        panel.grid.minor.y = element_blank()) + 
+  labs(x    = NULL,
+       y    = "EpiAtlas enhancer var.\nbin coverage by cCREs")
+
+ggsave("plots/seg tbl enhancer fractional coverage merged.png",
+       plot   = p,
+       units  = "in",
+       dpi    = 600,
+       width  = 10,
+       height = 2.4)
+
+p <-
+  seg_tbl_enh_cov %>%
+  filter(celltype %in% vector_celltypes) %>%
+  filter(measure == "fraction_covered_by_ccre", 
+         enhancer_category == "enhancer") %>%
+  ggplot(aes(x = variability_category, y = value)) +
+  geom_col() +
+  facet_wrap(facets = vars(celltype), nrow = 1) +
+  scale_y_continuous(labels = scales::label_percent()) +
+  theme_bw() +
+  theme(axis.text.x = element_text(angle = 35, hjust = 1)) +
+  theme(panel.grid.major.x = element_blank(),
+        panel.grid.minor.x = element_blank(),
+        panel.grid.major.y = element_blank(),
+        panel.grid.minor.y = element_blank()) + 
+  labs(x    = NULL,
+       y    = "EpiAtlas enhancer var.\nbin coverage by cCREs")
+
+ggsave("plots/seg tbl enhancer fractional coverage merged only breast cell types.png",
+       plot   = p,
+       units  = "in",
+       dpi    = 600,
+       width  = 10,
+       height = 2.25)
+
+p <-
+  seg_tbl_enh_cov %>%
+  filter(!(celltype %in% vector_celltypes)) %>%
+  filter(measure == "fraction_covered_by_ccre", 
+         enhancer_category == "enhancer") %>%
+  ggplot(aes(x = variability_category, y = value)) +
+  geom_col() +
+  facet_wrap(facets = vars(celltype), nrow = 1) +
+  scale_y_continuous(limits = c(0,1),
+                     labels = scales::label_percent()) +
+  theme_bw() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  theme(panel.grid.major.x = element_blank(),
+        panel.grid.minor.x = element_blank(),
+        panel.grid.major.y = element_blank(),
+        panel.grid.minor.y = element_blank()) + 
+  labs(x    = NULL,
+       y    = "EpiAtlas enhancer var.\nbin coverage by cCREs")
+
+ggsave("plots/seg tbl enhancer fractional coverage merged only t cells.png",
+       plot   = p,
+       units  = "in",
+       dpi    = 600,
+       width  = 5,
+       height = 2.125)
+
+```
+
+# bp unmerged
+```{r}
+p <-
+  seg_tbl_enh_cov %>%
+  filter(measure %in% c("enh_ccre_coverage_bp", "enh_ccre_not_present_bp")) %>%
+  filter(enhancer_category != "enhancer") %>%
+  mutate(enhancer_category = enhancer_category %>% factor(levels = epiatlas_state_levels_ordered)) %>%
+  mutate(measure = case_when(measure == "enh_ccre_coverage_bp"    ~ "covered by cCRE",
+                             measure == "enh_ccre_not_present_bp" ~ "not covered by cCRE") %>% factor(levels = c("not covered by cCRE", "covered by cCRE"))) %>%
+  ggplot(aes(x = variability_category, y = value, fill = measure)) +
+  geom_col() +
+  facet_grid(cols = vars(celltype), rows = vars(enhancer_category)) +
+  scale_y_log10(breaks = scales::breaks_log(base = 10),
+                labels = scales::label_log(base = 10)) +
+  scale_fill_manual(values = c("not covered by cCRE" = "grey80",
+                               "covered by cCRE"     = "grey20")) +
+  theme_bw() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  theme(panel.grid.major.x = element_blank(),
+        panel.grid.minor.x = element_blank()) +
+  labs(x    = "variability in EpiAtlas state across samples",
+       y    = "base pairs",
+       fill = "EpiAtlas ChromHMM state\ncoverage by cCREs")
+
+ggsave("plots/seg tbl enhancer bp coverage unmerged.png",
+       plot   = p,
+       units  = "in",
+       dpi    = 600,
+       width  = 10,
+       height = 8)
+
+```
+
+# bp merged
+```{r}
+p <-
+  seg_tbl_enh_cov %>%
+  filter(measure %in% c("enh_ccre_coverage_bp", "enh_ccre_not_present_bp")) %>%
+  filter(enhancer_category == "enhancer") %>%
+  mutate(measure = case_when(measure == "enh_ccre_coverage_bp"    ~ "covered by cCRE",
+                             measure == "enh_ccre_not_present_bp" ~ "not covered by cCRE") %>% factor(levels = c("not covered by cCRE", "covered by cCRE"))) %>%
+  ggplot(aes(x = variability_category, y = value, fill = measure)) +
+  geom_col() +
+  facet_grid(cols = vars(celltype), rows = vars(enhancer_category)) +
+  scale_y_log10(breaks = scales::breaks_log(base = 10),
+                labels = scales::label_log(base = 10)) +
+  scale_fill_manual(values = c("not covered by cCRE" = "grey80",
+                               "covered by cCRE"     = "grey20")) +
+  theme_bw() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  theme(panel.grid.major.x = element_blank(),
+        panel.grid.minor.x = element_blank()) +
+  labs(x    = "variability in EpiAtlas state across samples",
+       y    = "base pairs",
+       fill = "EpiAtlas ChromHMM state\ncoverage by cCREs")
+
+ggsave("plots/seg tbl enhancer bp coverage merged.png",
+       plot   = p,
+       units  = "in",
+       dpi    = 600,
+       width  = 10,
+       height = 2.4)
+
+```
+
+```{r}
+p <-
+  seg_tbl_enh_cov %>%
+  filter(measure %in% c("enh_ccre_coverage_bp", "enh_ccre_not_present_bp")) %>%
+  filter(enhancer_category %in% c("enhancer", "EnhG1", "EnhG2", "EnhA1", "EnhA2", "EnhWk", "EnhBiv")) %>%
+  mutate(enhancer_category = enhancer_category %>% factor(c("enhancer", "EnhG1", "EnhG2", "EnhA1", "EnhA2", "EnhWk", "EnhBiv"))) %>%
+  mutate(measure = case_when(measure == "enh_ccre_coverage_bp"    ~ "covered by cCRE",
+                             measure == "enh_ccre_not_present_bp" ~ "not covered by cCRE") %>% factor(levels = c("not covered by cCRE", "covered by cCRE"))) %>%
+  ggplot(aes(x = variability_category, y = value, fill = measure)) +
+  geom_col() +
+  facet_grid(cols = vars(celltype), rows = vars(enhancer_category)) +
+  scale_y_log10(breaks = scales::breaks_log(base = 10),
+                labels = scales::label_log(base = 10)) +
+  scale_fill_manual(values = c("not covered by cCRE" = "grey80",
+                               "covered by cCRE"     = "grey20")) +
+  theme_bw() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  theme(panel.grid.major.x = element_blank(),
+        panel.grid.minor.x = element_blank()) +
+  labs(x    = "variability in EpiAtlas state across samples",
+       y    = "base pairs",
+       fill = "EpiAtlas ChromHMM state\ncoverage by cCREs")
+
+ggsave("plots/seg tbl enhancer bp coverage BOTH.png",
+       plot   = p,
+       units  = "in",
+       dpi    = 600,
+       width  = 10,
+       height = 10)
+
+```

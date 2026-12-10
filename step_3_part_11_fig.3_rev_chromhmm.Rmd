@@ -1,0 +1,1665 @@
+---
+title: "R Notebook"
+output:
+  html_document:
+    self_contained: false
+knit: (function(input, ...) rmarkdown::render(input, output_dir = tempdir()))
+---
+
+# Load libraries and set constants
+```{r}
+# Load constants
+suppressWarnings(suppressMessages(suppressPackageStartupMessages(source("00_setup.R"))))
+
+```
+
+# Read in objects
+```{r}
+# -----------------------------
+# User inputs
+# -----------------------------
+# Peak list (WASP)
+list_peak_ind <- readRDS("objects/list_peak_ind.RDS")
+
+# Missing assay
+list_peak_ind$Individual_6$BC$H3K9me3 <- NULL
+
+# Paths
+chromsizes_path <- "/projects/epigenomics3/epigenomics3_results/users/ahauduc/arp/refs/chrom_info/hg38_no_alt_canonical.chromsizes.txt"
+binarized_dir   <- "chromhmm/chromhmm_binarized_from_peaks"
+
+# These must be ChromHMM-format annotation dirs that include hg38 subdirs
+# (typically from the ChromHMM distribution).
+coordsdir  <- "chromhmm/ChromHMM/COORDS"
+anchorsdir <- "chromhmm/ChromHMM/ANCHORFILES"
+
+# Bins & states
+binsize       <- 200L
+num_states    <- 18L
+missing_value <- 2L
+
+# Fixed mark and celltype order used everywhere (important!)
+marks_ordered       <- vector_marks     %>% sort()
+cell_types_expected <- vector_celltypes %>% sort()
+
+```
+
+#########################################################################################################################################################
+# Run ChromHMM workflow
+#########################################################################################################################################################
+
+# Build hg38 bins and standardize seqlevels
+```{r}
+read_chromsizes <- 
+  function(chromsizes_path) {
+    chrom_df <- 
+      read.table(
+        chromsizes_path,
+        sep = "\t",
+        header = FALSE,
+        col.names = c("seqnames", "seqlength"),
+        stringsAsFactors = FALSE
+      )
+    setNames(chrom_df$seqlength, chrom_df$seqnames)
+  }
+
+# keep canonical chromosomes for speed and reproducibility
+seqlens     <- read_chromsizes(chromsizes_path)
+seqlens_std <- seqlens[intersect(names(seqlens), const_canonical_chromosomes)]
+
+# tile the genome into ChromHMM bins (200 bp default) 
+bin_gr <- 
+  tileGenome(
+    seqlens_std,
+    tilewidth = binsize,
+    cut.last.tile.in.chrom = TRUE
+  )
+
+standardize_gr <- 
+  function(gr, seqlens_std) {
+    # If/else: propagate NULL for missing assays
+    if (is.null(gr)) {
+      return(NULL)
+    }
+    
+    gr <- keepSeqlevels(gr, value = names(seqlens_std), pruning.mode = "coarse")
+    seqlengths(gr) <- seqlens_std[seqlevels(gr)]
+    gr
+  }
+
+```
+
+# Enumerate cells (8 individuals × 4 cell types = 32 “cells”)
+```{r}
+individuals <- names(list_peak_ind)
+
+cell_manifest <-
+  crossing(individual = individuals,
+           cell_type  = cell_types_expected) %>%
+  mutate(cell_id = paste(individual, cell_type, sep = "__"))
+
+cell_ids <- cell_manifest$cell_id
+
+```
+
+# Write ChromHMM binarized files (encode missing assays as 2)
+```{r}
+# -----------------------------
+# fast binarization from peaks using bin indices (no bin GRanges needed)
+# -----------------------------
+# Create dir
+dir.create(binarized_dir, recursive = TRUE, showWarnings = FALSE)
+
+# Extract marks robustly (handles missing Individual_6$BC$H3K9me3)
+extract_marks <- 
+  function(list_peak_ind, individual, cell_type, marks_ordered) {
+    cell_list <- list_peak_ind[[individual]][[cell_type]]
+    
+    # If/else: missing cell type container is an error (adjust if you want to allow)
+    if (is.null(cell_list)) {
+      stop("Missing cell_type '", cell_type, "' under individual '", individual, "'.")
+    }
+    
+    marks_gr <- 
+      map(marks_ordered, function(mk) {
+        cell_list[[mk]]  # may be NULL for missing assay
+      })
+    names(marks_gr) <- marks_ordered
+    
+    marks_gr
+  }
+
+# Binarize peaks
+binarize_peaks_chr <- 
+  function(gr_chr, n_bins, binsize) {
+    # If/else: no peaks -> all zeros
+    if (is.null(gr_chr) || length(gr_chr) == 0) {
+      return(rep.int(0L, n_bins))
+    }
+    
+    # convert peak coordinates to [bin_start, bin_end] indices (1-based)
+    bin_start <- ((start(gr_chr) - 1L) %/% binsize) + 1L
+    bin_end   <- ((end(gr_chr)   - 1L) %/% binsize) + 1L
+    
+    # clamp to valid bin index range
+    bin_start <- pmax.int(1L, pmin.int(n_bins, bin_start))
+    bin_end   <- pmax.int(1L, pmin.int(n_bins, bin_end))
+    
+    # mark bins covered by any peak using an Rle coverage of bin-index intervals
+    covered_rle <- coverage(IRanges(start = bin_start, end = bin_end), width = n_bins)
+    
+    as.integer(as.vector(covered_rle > 0))
+  }
+
+write_chromhmm_binary_for_cell <- 
+  function(
+    cell_id,
+    marks_gr,
+    seqlens_std,
+    binsize,
+    out_dir,
+    marks_ordered,
+    missing_value
+  ) {
+    # split each mark by chromosome once to avoid repeated filtering
+    marks_by_chr <-
+      map(marks_gr, function(gr) {
+        if (is.null(gr)) {
+          return(NULL)
+        }
+        split(gr, as.character(seqnames(gr)))
+      })
+    
+    for (chr in names(seqlens_std)) {
+      n_bins <- as.integer(seqlens_std[[chr]] %/% binsize)
+      
+      # If/else: very short contigs could yield 0 bins at this binsize
+      if (n_bins <= 0L) {
+        next
+      }
+      
+      present_mat <- matrix(0L, nrow = n_bins, ncol = length(marks_ordered))
+      colnames(present_mat) <- marks_ordered
+      
+      for (j in seq_along(marks_ordered)) {
+        mk <- marks_ordered[[j]]
+        mk_split <- marks_by_chr[[mk]]
+        
+        # If/else: assay missing entirely -> all 2's (ChromHMM missing code) :contentReference[oaicite:1]{index=1}
+        if (is.null(mk_split)) {
+          present_mat[, j] <- missing_value
+          next
+        }
+        
+        gr_chr <- mk_split[[chr]]
+        present_mat[, j] <- binarize_peaks_chr(gr_chr, n_bins = n_bins, binsize = binsize)
+      }
+      
+      # ChromHMM requires "_binary" in filename and specific header lines :contentReference[oaicite:2]{index=2}
+      out_file <- file.path(out_dir, paste0(cell_id, "_", chr, "_binary.txt"))
+      
+      con <- file(out_file, open = "wt")
+      on.exit(close(con), add = TRUE)
+      
+      writeLines(paste(cell_id, chr, sep = "\t"), con = con)
+      writeLines(paste(marks_ordered, collapse = "\t"), con = con)
+      
+      write.table(
+        present_mat,
+        file = con,
+        sep = "\t",
+        row.names = FALSE,
+        col.names = FALSE,
+        quote = FALSE
+      )
+      
+      close(con)
+    }
+    
+    invisible(TRUE)
+  }
+
+# -----------------------------
+# run the writing in parallel over (individual, cell_type)
+# -----------------------------
+# write each cell’s per-chromosome *_binary.txt files in parallel
+future_pwalk(
+  .l = list(
+    individual = cell_manifest$individual,
+    cell_type = cell_manifest$cell_type,
+    cell_id = cell_manifest$cell_id
+  ),
+  .f = function(individual, cell_type, cell_id) {
+    marks_gr_raw <- extract_marks(
+      list_peak_ind = list_peak_ind,
+      individual = individual,
+      cell_type = cell_type,
+      marks_ordered = marks_ordered
+    )
+    
+    # standardize to canonical hg38 seqlevels; preserve NULL for missing assays
+    marks_gr_std <-
+      map(marks_gr_raw, function(gr) {
+        standardize_gr(gr, seqlens_std)
+      })
+    
+    write_chromhmm_binary_for_cell(
+      cell_id = cell_id,
+      marks_gr = marks_gr_std,
+      seqlens_std = seqlens_std,
+      binsize = binsize,
+      out_dir = binarized_dir,
+      marks_ordered = marks_ordered,
+      missing_value = missing_value
+    )
+    
+  }, .options = my_furrr_opts)
+
+pwalk(
+  .l = list(
+    individual = cell_manifest$individual[32],
+    cell_type = cell_manifest$cell_type[32],
+    cell_id = cell_manifest$cell_id[32]
+  ),
+  .f = function(individual, cell_type, cell_id) {
+    marks_gr_raw <- extract_marks(
+      list_peak_ind = list_peak_ind,
+      individual = individual,
+      cell_type = cell_type,
+      marks_ordered = marks_ordered
+    )
+    
+    # standardize to canonical hg38 seqlevels; preserve NULL for missing assays
+    marks_gr_std <-
+      map(marks_gr_raw, function(gr) {
+        standardize_gr(gr, seqlens_std)
+      })
+    
+    write_chromhmm_binary_for_cell(
+      cell_id = cell_id,
+      marks_gr = marks_gr_std,
+      seqlens_std = seqlens_std,
+      binsize = binsize,
+      out_dir = binarized_dir,
+      marks_ordered = marks_ordered,
+      missing_value = missing_value
+    )
+  })
+
+```
+
+# Run ChromHMM via segmenter::learn_model() (shared model across 32 cells)
+```{r}
+# Model outdir
+model_outdir    <- "chromhmm/chromhmm_model_out_epiatlas"
+
+# output dir
+if (!dir.exists(model_outdir)) dir.create(model_outdir, recursive = TRUE)
+
+# pretrained model file (EpiAtlas 18-state core+K27ac, 6 marks)
+# this is commonly used as a standard 18-state model with your exact 6 marks
+pretrained_model_path <- "/projects/edcc_new/production/ChIP/SyS/ChromHMM/model_18_core_K27ac.txt"
+
+# locate ChromHMM.jar
+chromhmm_jar <- list.files(system.file(package = "segmenter"), recursive = TRUE, pattern = "ChromHMM\\.jar$", full.names = TRUE)
+
+# run MakeSegmentation
+# binarized_dir must contain CELL_CHR_binary.txt files, with mark names/order compatible with the model
+system2(
+  "java",
+  args = 
+    c("-Xmx16G",
+      "-jar", chromhmm_jar,
+      "MakeSegmentation",
+      pretrained_model_path,
+      binarized_dir,
+      model_outdir)
+)
+
+# read the pretrained model file into the same structure segmenter uses
+model_list <- read_model_file(pretrained_model_path)
+
+# state/mark order as stored in the model file
+mark_levels <-
+  model_list$emissionprobs %>%
+  as_tibble() %>%
+  rename(state = V1, mark = V3, obs = V4) %>%
+  mutate(obs = as.integer(obs)) %>%
+  filter(obs == 1) %>%
+  distinct(mark) %>%
+  pull(mark)
+
+k_states <- model_list$number_states
+
+emissions_mat <-
+  model_list$emissionprobs %>%
+  as_tibble() %>%
+  rename(state = V1, mark = V3, obs = V4, prob = V5) %>%
+  mutate(
+    state = as.integer(state),
+    obs = as.integer(obs),
+    prob = as.numeric(prob),
+    mark = factor(mark, levels = mark_levels)
+  ) %>%
+  filter(obs == 1) %>%
+  select(state, mark, prob) %>%
+  pivot_wider(names_from = mark, values_from = prob) %>%
+  arrange(state) %>%
+  mutate(state_raw = paste0("E", state)) %>%
+  select(-state) %>%
+  column_to_rownames("state_raw") %>%
+  as.matrix()
+
+storage.mode(emissions_mat) <- "numeric"
+stopifnot(nrow(emissions_mat) == k_states, ncol(emissions_mat) == model_list$number_marks)
+
+transitions_mat <-
+  model_list$transitionprobs %>%
+  as_tibble() %>%
+  rename(from = V1, to = V2, prob = V3) %>%
+  mutate(
+    from = as.integer(from),
+    to = as.integer(to),
+    prob = as.numeric(prob)
+  ) %>%
+  complete(from = 1:k_states, to = 1:k_states, fill = list(prob = 0)) %>%
+  arrange(from, to) %>%
+  pivot_wider(names_from = to, values_from = prob) %>%
+  arrange(from) %>%
+  mutate(from_state = paste0("E", from)) %>%
+  select(-from) %>%
+  column_to_rownames("from_state") %>%
+  as.matrix()
+
+colnames(transitions_mat) <- paste0("E", seq_len(k_states))
+storage.mode(transitions_mat) <- "numeric"
+stopifnot(all(dim(transitions_mat) == c(k_states, k_states)))
+
+k_states <- nrow(emissions_mat)  # will be 18
+
+epiatlas_18_mnemonics <-
+  c(
+    "TssA","TssFlnk","TssFlnkU","TssFlnkD",
+    "Tx","TxWk",
+    "EnhG1","EnhG2",
+    "EnhA1","EnhA2",
+    "EnhWk",
+    "ZNF/Rpts",
+    "Het",
+    "TssBiv",
+    "EnhBiv",
+    "ReprPC","ReprPCWk",
+    "Quies"
+  )
+
+stopifnot(k_states == 18)
+
+state_mnemonic_tbl <-
+  tibble(state_index = seq_len(k_states)) %>%
+  mutate(
+    state_raw = paste0("E", state_index),
+    mnemonic = epiatlas_18_mnemonics[state_index],
+    class = str_remove(mnemonic, "\\d+$")
+  )
+
+# read per-cell segmentation BEDs written by MakeSegmentation
+# ChromHMM outputs either *_segment.bed or *_segments.bed depending on version/settings,
+# so check both.
+read_cell_segments <- 
+  function(cell_id, numstates, outdir) {
+    f1 <- file.path(outdir, paste0(cell_id, "_", numstates, "_segment.bed"))
+    f2 <- file.path(outdir, paste0(cell_id, "_", numstates, "_segments.bed"))
+    
+    seg_file <- if (file.exists(f1)) f1 else if (file.exists(f2)) f2 else NA_character_
+    if (is.na(seg_file)) {
+      stop("missing segmentation file for ", cell_id, " (looked for ", basename(f1), " / ", basename(f2), ")")
+    }
+    
+    read_segements_file(seg_file)
+  }
+
+segments_list <-
+  set_names(
+    map(cell_ids, function(cell_id) read_cell_segments(cell_id, num_states, model_outdir)),
+    cell_ids
+  )
+
+# build a minimal segmentation object that passes validation
+obj_pretrained <-
+  new("segmentation",
+      model = model_list,
+      emission = emissions_mat,
+      transition = transitions_mat,
+      overlap = list(),
+      TSS = list(),
+      TES = list(),
+      segment = segments_list,
+      bins = list(),
+      counts = list())
+
+# accessors
+segments_gr <- segmenter::segment(obj_pretrained)
+emissions   <- emission(obj_pretrained)
+transitions <- transition(obj_pretrained)
+
+```
+
+# 6) Build state mnemonic mapping and relabel segments
+```{r}
+state_mnemonic_tbl <-
+  tibble(state_index = seq_len(k_states)) %>%
+  mutate(
+    state_raw = paste0("E", state_index),
+    mnemonic = if (k_states == 18) epiatlas_18_mnemonics[state_index] else state_raw,
+    class = str_remove(mnemonic, "\\d+$")
+  )
+
+if (k_states != 18) { stop("Your pretrained model has K = ", k_states, ". The EpiAtlas mnemonic set here is defined for K = 18.") }
+
+to_state_raw <-
+  function(x) {
+    x_chr <- as.character(x)
+
+    state_num <-
+      case_when(
+        str_detect(x_chr, "^E\\d+$") ~ as.integer(str_remove(x_chr, "^E")),
+        str_detect(x_chr, "^\\d+$") ~ as.integer(x_chr),
+        str_detect(x_chr, "^\\d+_") ~ as.integer(str_extract(x_chr, "^\\d+")),
+        TRUE ~ NA_integer_
+      )
+
+    if_else(is.na(state_num), x_chr, paste0("E", state_num))
+  }
+
+segments_gr_labeled <-
+  imap(segments_gr, function(gr, cell_id) {
+    gr$state_raw <- to_state_raw(gr$state)
+
+    idx <- match(gr$state_raw, state_mnemonic_tbl$state_raw)
+    gr$state <- if_else(is.na(idx), gr$state_raw, state_mnemonic_tbl$mnemonic[idx])
+
+    gr
+  })
+
+# if you want to force Jaccard to use *only* pretrained states:
+state_col <- "state"  # keep this as "state" to use EpiAtlas mnemonics
+all_states <- 
+  c("TssA","TssFlnk","TssFlnkU","TssFlnkD",
+    "Tx","TxWk",
+    "EnhG1","EnhG2",
+    "EnhA1","EnhA2",
+    "EnhWk",
+    "ZNF/Rpts",
+    "Het",
+    "TssBiv",
+    "EnhBiv",
+    "ReprPC","ReprPCWk",
+    "Quies")
+
+
+```
+
+# Within AND between (1 vs 3 cell) Jaccard comparisons (EpiAtlas mnemonics only)
+```{r}
+# as_granges_seg
+as_granges_seg <-
+  function(seg) {
+    if (inherits(seg, "GRanges")) {
+      return(seg)
+    }
+
+    if (!is.data.frame(seg)) {
+      stop("Expected GRanges or data.frame; got: ", paste(class(seg), collapse = ", "))
+    }
+
+    nms <- names(seg)
+
+    seq_col   <- intersect(nms, c("chrom", "chr", "seqnames", "seqname", "V1"))[1]
+    start_col <- intersect(nms, c("start", "chromStart", "V2"))[1]
+    end_col   <- intersect(nms, c("end",   "chromEnd", "V3"))[1]
+    state_col <- intersect(nms, c("state", "name", "V4"))[1]
+
+    if (any(is.na(c(seq_col, start_col, end_col, state_col)))) {
+      stop(
+        "Could not infer columns. Need seq/start/end/state among: ",
+        paste(nms, collapse = ", ")
+      )
+    }
+
+    df <-
+      seg %>%
+      transmute(
+        seqnames = .data[[seq_col]],
+        start    = as.integer(.data[[start_col]]),
+        end      = as.integer(.data[[end_col]]),
+        state    = as.character(.data[[state_col]])
+      )
+
+    start_is_zero_based <- suppressWarnings(min(df$start, na.rm = TRUE)) == 0L
+    if (start_is_zero_based) {
+      df <- df %>% mutate(start = start + 1L)
+    }
+
+    gr <- GenomicRanges::makeGRangesFromDataFrame(
+      df,
+      seqnames.field = "seqnames",
+      start.field = "start",
+      end.field = "end",
+      keep.extra.columns = TRUE
+    )
+
+    gr
+  }
+
+# segments_gr_labeled
+segments_gr_labeled <- imap(segments_gr_labeled, function(seg, cell_id) { as_granges_seg(seg) })
+
+```
+
+```{r}
+# get_state_ranges
+get_state_ranges <-
+  function(gr, state_label, state_col) {
+    vals <- mcols(gr)[[state_col]]
+
+    if (is.null(vals)) {
+      return(gr[0])
+    }
+
+    keep <- as.character(vals) == state_label
+    gr_keep <- gr[keep]
+
+    reduce_ranges(gr_keep)
+  }
+
+# state_ranges_by_cell
+state_ranges_by_cell <-
+  imap(segments_gr_labeled, function(gr, cell_id) {
+    map(all_states, function(state_label) {
+      get_state_ranges(gr, state_label = state_label, state_col = state_col)
+    }) %>%
+      set_names(all_states)
+  })
+
+# cell_manifest2
+cell_manifest2 <-
+  tibble(cell_id = names(segments_gr_labeled)) %>%
+  separate(cell_id, into = c("individual", "cell_type"), sep = "__", remove = FALSE)
+
+# Make pairs
+make_pairs <-
+  function(individual_vec) {
+    crossing(individual_a = individual_vec, 
+             individual_b = individual_vec) %>%
+      filter(individual_a < individual_b)
+  }
+
+# 1 vs 3 cell comparisons (EpiAtlas mnemonics only; GRanges-safe filtering)
+# This adds a second facet row with "Cell type vs other 3" comparisons pooled across the other cell types.
+# This computes a bp-weighted Jaccard per EpiAtlas state mnemonic for every within-cell-type individual pair.
+jaccard_bp <-
+  function(gr_a, gr_b, empty_union_value = NA_real_) {
+    union_bp <- sum(width(union_ranges(gr_a, gr_b) %>% reduce_ranges()))
+    if (union_bp == 0) {
+      return(empty_union_value)
+    }
+    inter_bp <- sum(width(intersect_ranges(gr_a, gr_b) %>% reduce_ranges()))
+    inter_bp / union_bp
+  }
+
+# WITHIN ---------------------------------------------------------------------------------------------------
+pair_tbl_within <-
+  cell_manifest2 %>%
+  group_by(cell_type) %>%
+  summarize(individuals = list(sort(unique(individual))), .groups = "drop") %>%
+  mutate(pairs = map(individuals, function(ind_vec) make_pairs(ind_vec))) %>%
+  select(cell_type, pairs) %>%
+  unnest(pairs) %>%
+  mutate(cell_id_a = paste(individual_a, cell_type, sep = "__"),
+         cell_id_b = paste(individual_b, cell_type, sep = "__"))
+
+jaccard_tbl_within <-
+  pair_tbl_within %>%
+  crossing(state = all_states) %>%
+  mutate(
+    jaccard = pmap_dbl(
+      list(cell_id_a, cell_id_b, state),
+      function(cell_id_a, cell_id_b, state) {
+        gr_a <- state_ranges_by_cell[[cell_id_a]][[state]]
+        gr_b <- state_ranges_by_cell[[cell_id_b]][[state]]
+        jaccard_bp(gr_a, gr_b, empty_union_value = NA_real_)
+      }
+    )
+  ) %>%
+  transmute(
+    comparison_group = "Within cell type",
+    cell_type,
+    state,
+    individual_a,
+    individual_b,
+    jaccard
+  )
+
+# 1 vs 3 ---------------------------------------------------------------------------------------------------
+cell_types <- sort(unique(cell_manifest2$cell_type))
+individuals <- sort(unique(cell_manifest2$individual))
+cell_ids_available <- names(segments_gr_labeled)
+
+pair_tbl_between_1v3 <-
+  crossing(
+    cell_type = cell_types,
+    other_cell_type = cell_types,
+    individual_a = individuals,
+    individual_b = individuals
+  ) %>%
+  filter(other_cell_type != cell_type) %>%
+  filter(individual_a != individual_b) %>%
+  mutate(
+    cell_id_a = paste(individual_a, cell_type, sep = "__"),
+    cell_id_b = paste(individual_b, other_cell_type, sep = "__")
+  ) %>%
+  filter(cell_id_a %in% cell_ids_available, cell_id_b %in% cell_ids_available) %>%
+  select(cell_type, individual_a, individual_b, cell_id_a, cell_id_b)
+
+jaccard_tbl_between_1v3 <-
+  pair_tbl_between_1v3 %>%
+  crossing(state = all_states) %>%
+  mutate(
+    jaccard = pmap_dbl(
+      list(cell_id_a, cell_id_b, state),
+      function(cell_id_a, cell_id_b, state) {
+        gr_a <- state_ranges_by_cell[[cell_id_a]][[state]]
+        gr_b <- state_ranges_by_cell[[cell_id_b]][[state]]
+        jaccard_bp(gr_a, gr_b, empty_union_value = NA_real_)
+      }
+    )
+  ) %>%
+  transmute(
+    comparison_group = "Cell type vs other 3",
+    cell_type,
+    state,
+    individual_a,
+    individual_b,
+    jaccard
+  )
+
+# Combine WITHIN & 1 + 3 and plot ----------------------------------------------------------------------------
+jaccard_tbl_1v3 <-
+  bind_rows(jaccard_tbl_within, jaccard_tbl_between_1v3) %>%
+  mutate(comparison_group = factor(comparison_group, levels = c("Within cell type", "Cell type vs other 3")),
+         cell_type = factor(cell_type, levels = vector_celltypes),
+         state = factor(state, levels = all_states)) %>%
+  arrange(comparison_group, cell_type, state, individual_a, individual_b)
+
+```
+
+# PLOT
+```{r}
+plot_df_prepped2 <-
+  jaccard_tbl_1v3 %>%
+  filter(!is.na(jaccard)) %>%
+  mutate(cell_type = factor(cell_type, levels = vector_celltypes),
+         state = factor(state, levels = all_states))
+
+# # Plot
+# p <- 
+#   plot_df_prepped2 %>%
+#   ggplot(aes(x = state, y = jaccard, fill = cell_type)) +
+#   geom_boxplot(position = position_dodge2(width = 0.8, preserve = "single"),
+#                outlier.alpha = 0.25) +
+#   facet_grid(rows = vars(comparison_group)) +
+#   scale_fill_manual(values = vector_celltype_colors_light) +
+#   # ylim(c(0, 1)) +
+#   theme_bw() +
+#   theme(panel.grid.major.x = element_blank(),
+#         panel.grid.minor.x = element_blank()) +
+#   theme() +
+#   labs(
+#     # title = "Per-state Jaccard similarity across individuals (EpiAtlas mnemonics)",
+#     x = "EpiAtlas state mnemonic",
+#     y = "Jaccard index (bp intersection / bp union)",
+#     fill = "cell type")
+# 
+# 
+# ggsave("plots/fig.3a_new_chromhmm_jaccard_within_and_between_1v3_v3.png",
+#        plot   = p,
+#        units  = "in",
+#        dpi    = 600,
+#        width  = 15 * 0.8,
+#        height = 6  * 0.8)
+# 
+# p <- p + theme(text = element_text(family = "Nimbus Sans"))
+# 
+# ggsave(
+#   "plots/chromhmm_jaccard_within_and_between_1v3_v3.svg",
+#   plot   = p,
+#   units  = "in",
+#   width  = 15 * 0.8,
+#   height = 6  * 0.8
+# )
+# 
+# # Get summary stats for paper
+# plot_df_prepped2 %>% 
+#   filter(state %>% str_detect("^Enh")) %>% 
+#   summarize(mean_jaccard = mean(jaccard), 
+#             .by = comparison_group)
+
+
+# New faceted Jaccard
+
+# ── Fig. 3a: Nested facet Jaccard boxplots ────────────────────────────────────
+# Shorten comparison labels for compact facet strips
+plot_df_nested <-
+  plot_df_prepped2 %>%
+  mutate(
+    comparison_short = case_when(
+      comparison_group == "Within cell type"      ~ "within cell type",
+      comparison_group == "Cell type vs other 3"  ~ "versus others"
+    ) %>%
+      factor(levels = c("within cell type", "versus others")),
+    # assign states to row 1 (first 9) or row 2 (last 9)
+    state_idx = as.integer(state),
+    state_row = factor(
+      if_else(state_idx <= 9, "row1", "row2"),
+      levels = c("row1", "row2")
+    )
+  )
+
+# ── Facet strip colors (edit these to tune) ───────────────────────────────────
+# Outer strip = chromatin state mnemonic (18 strips total)
+# Single neutral fill keeps focus on the label text, which already encodes
+# state identity. If you want per-state coloring by functional class, see the
+# commented `state_strip_fills_by_class` block below.
+state_strip_fill   <- "grey85"   # neutral light grey
+state_strip_text   <- "#1A1A1A"   # near-black text
+
+# Inner strip = comparison type (36 strips total: within / vs, alternating per state)
+# Mint vs peach gives high contrast against each other and doesn't conflict
+# with the LC/LP/BC/SC boxplot fills (orange, red, blue, grey).
+within_strip_fill  <- "white"   # mint / seafoam — "within cell type"
+within_strip_text  <- "#1A1A1A"
+
+vs_strip_fill      <- "grey70"   # peach / coral — "versus others"
+vs_strip_text      <- "#1A1A1A"
+
+# Strip outline color (applies to all strip rectangles)
+strip_outline      <- "grey40"
+
+# Optional: per-state coloring by functional class (uncomment to use)
+# state_strip_fills_by_class <- c(
+#   TssA      = "#FF8A80",  TssFlnk   = "#FFAB91",  TssFlnkU  = "#FFAB91",
+#   TssFlnkD  = "#FFAB91",  Tx        = "#A5D6A7",  TxWk      = "#81C784",
+#   EnhG1     = "#DCE775",  EnhG2     = "#DCE775",  EnhA1     = "#FFD180",
+#   EnhA2     = "#FFD180",  EnhWk     = "#FFF59D",  `ZNF/Rpts` = "#80CBC4",
+#   Het       = "#B39DDB",  TssBiv    = "#EF9A9A",  EnhBiv     = "#BCAAA4",
+#   ReprPC    = "#BDBDBD",  ReprPCWk  = "#E0E0E0",  Quies      = "#FAFAFA"
+# )
+# state_fills_vec <- state_strip_fills_by_class[levels(plot_df_nested$state)]
+
+# ── Build per-strip fill and text vectors ─────────────────────────────────────
+# Strip rendering order under facet_nested_wrap(vars(state, comparison_short)):
+#   outer layer  = 18 state strips, in `levels(plot_df_nested$state)` order
+#   inner layer  = 36 comparison strips, alternating within / vs per state
+n_states <- nlevels(plot_df_nested$state)
+
+# To use per-state class colors instead, swap `rep(state_strip_fill, n_states)`
+# for `state_fills_vec` after uncommenting the block above.
+outer_fills <- rep(state_strip_fill, n_states)
+outer_texts <- rep(state_strip_text, n_states)
+
+inner_fills <- rep(c(within_strip_fill, vs_strip_fill),  n_states)
+inner_texts <- rep(c(within_strip_text, vs_strip_text),  n_states)
+
+# ── Fig. 3a: Nested facet Jaccard boxplots with colored strips ───────────────
+p_fig3a <-
+  plot_df_nested %>%
+  ggplot(aes(x = cell_type, y = jaccard, fill = cell_type)) +
+  geom_boxplot(
+    width         = 0.7,
+    outlier.size  = 0.5,
+    outlier.alpha = 0.3
+  ) +
+  ggh4x::facet_nested_wrap(
+    vars(state, comparison_short),
+    ncol      = 18,
+    nest_line = element_line(linewidth = 0.5, colour = "grey40"),
+    strip     = ggh4x::strip_nested(
+      background_x = ggh4x::elem_list_rect(
+        fill   = c(outer_fills, inner_fills),
+        colour = strip_outline
+      ),
+      text_x = ggh4x::elem_list_text(
+        colour = c(outer_texts, inner_texts),
+        size   = c(rep(8,    n_states), rep(6.5,    2 * n_states)),
+        face   = c(rep("bold", n_states), rep("plain", 2 * n_states))
+      ),
+      by_layer_x = FALSE
+    )
+  ) +
+  scale_fill_manual(values = vector_celltype_colors_light) +
+  theme_bw() +
+  theme(
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor.x = element_blank(),
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor.y = element_blank(),
+    legend.position    = "none"
+  ) +
+  labs(
+    x    = NULL,
+    y    = "Jaccard index (bp intersection / bp union)",
+    fill = "Cell type"
+  )
+
+ggsave(
+  "plots/jaccard_boxplots_nested_facet_v3.png",
+  plot   = p_fig3a,
+  units  = "in",
+  dpi    = 600,
+  width  = 15.5 * 1.0,
+  height = 6    * 1.0
+)
+
+```
+
+
+# Emissions matrix
+```{r}
+# Emissions matrix (EpiAtlas mnemonics; no dominant-mark logic)
+mark_levels <- colnames(emissions)
+state_levels <- state_mnemonic_tbl$mnemonic
+
+emissions_long <-
+  as_tibble(emissions) %>%
+  mutate(state_index = row_number()) %>%
+  pivot_longer(
+    cols = -state_index,
+    names_to = "mark",
+    values_to = "value"
+  ) %>%
+  mutate(
+    state = state_mnemonic_tbl$mnemonic[state_index],
+    mark = factor(mark, levels = mark_levels),
+    state = factor(state, levels = rev(state_levels))
+  )
+
+emissions_long %>%
+  ggplot(aes(x = mark, y = state, fill = value)) +
+  geom_tile() +
+  scale_fill_viridis_c(
+    option = "viridis",
+    na.value = "white",
+    limits = c(0, 1),
+    name = "emission"
+  ) +
+  scale_x_discrete(expand = c(0, 0)) +
+  scale_y_discrete(expand = c(0, 0)) +
+  theme_bw() +
+  theme(
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor.x = element_blank(),
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor.y = element_blank()
+  ) +
+  labs(
+    title = "ChromHMM emissions heatmap (EpiAtlas 18-state model)",
+    x = NULL,
+    y = NULL
+  )
+
+ggsave("plots/chromhmm emissions heatmap v3.png",
+       units = "in",
+       width  = 6.5,
+       height = 5.5)
+
+```
+
+# Emissions correlation
+```{r}
+# HEATMAP ---------------------------------------------------------------------------------------------------------------
+# Pearson correlation heatmap between EpiAtlas states (based on emission vectors)
+cluster_states <- FALSE  # set TRUE to reorder states by clustering on 1 - correlation
+
+emissions_mat <- as.matrix(emissions)
+storage.mode(emissions_mat) <- "numeric"
+
+state_levels <-
+  state_mnemonic_tbl %>%
+  arrange(state_index) %>%
+  pull(mnemonic)
+
+stopifnot(nrow(emissions_mat) == length(state_levels))
+
+rownames(emissions_mat) <- state_levels
+
+cor_mat <- cor(t(emissions_mat), method = "pearson", use = "pairwise.complete.obs")
+
+if (cluster_states) {
+  hc <- hclust(as.dist(1 - cor_mat))
+  ord <- hc$order
+  cor_mat <- cor_mat[ord, ord, drop = FALSE]
+  state_levels <- state_levels[ord]
+}
+
+cor_long <-
+  as.data.frame(as.table(cor_mat)) %>%
+  as_tibble() %>%
+  transmute(state_x = as.character(Var1),
+            state_y = as.character(Var2),
+            r       = as.numeric(Freq)) %>%
+  mutate(state_x = factor(state_x, levels = state_levels),
+         state_y = factor(state_y, levels = rev(state_levels)))
+
+cor_long %>%
+  ggplot(aes(x = state_x, y = state_y, fill = r)) +
+  geom_tile() +
+  coord_fixed() +
+  scale_fill_viridis_c(option = "viridis",
+                       na.value = "white",
+                       # limits = c(-1, 1),
+                       direction = -1,
+                       name = "Pearson r") +
+  scale_x_discrete(expand = c(0, 0)) +
+  scale_y_discrete(expand = c(0, 0)) +
+  theme_bw() +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1),
+        panel.grid.major = element_blank(),
+        panel.grid.minor = element_blank()) +
+  labs(title = "EpiAtlas state correlation (emission vectors)",
+       x = NULL,
+       y = NULL)
+ggsave("plots/epiatlas state emission correlation heatmap v3.png",
+       units  = "in",
+       width  = 7,
+       height = 6.5)
+
+# Dendrogram ---------------------------------------------------------------------------------------------------------------
+
+emissions_mat <-
+  emissions %>%
+  as.matrix()
+
+storage.mode(emissions_mat) <- "numeric"
+
+state_levels <-
+  state_mnemonic_tbl %>%
+  arrange(state_index) %>%
+  pull(mnemonic)
+
+stopifnot(nrow(emissions_mat) == length(state_levels))
+
+rownames(emissions_mat) <- state_levels
+
+cosine_dist <-
+  function(x, y) {
+    denom <- sqrt(sum(x^2)) * sqrt(sum(y^2))
+    if (denom == 0) {
+      return(NA_real_)
+    }
+    1 - sum(x * y) / denom
+  }
+
+dist_cos <-
+  proxy::dist(emissions_mat,
+              method  = cosine_dist,
+              by_rows = TRUE) %>%
+  as.dist()
+
+hc <-
+  hclust(dist_cos,
+         method = "average")
+
+cluster_cols <- viridisLite::viridis(5)
+
+dend <-
+  as.dendrogram(hc) %>%
+  color_branches(k = 5, col = cluster_cols) %>%
+  color_labels(k = 5, col = cluster_cols) %>%
+  set("labels_cex", 0.9) %>%
+  set("branches_lwd", 1)
+
+ggd <- as.ggdend(dend)
+
+seg_df <- ggd$segments
+lab_df <- ggd$labels
+
+if (!"col" %in% names(seg_df)) {
+  seg_df$col <- "black"
+}
+if (!"col" %in% names(lab_df)) {
+  lab_df$col <- "black"
+}
+
+label_offset <- 0.03 * max(seg_df$y, na.rm = TRUE)
+
+seg_df_h <-
+  seg_df %>%
+  transmute(x    = y,
+            y    = x,
+            xend = yend,
+            yend = xend,
+            col  = col)
+
+lab_df_h <-
+  lab_df %>%
+  transmute(x     = -label_offset,
+            y     = x,
+            label = label,
+            col   = col)
+
+p_dend <-
+  ggplot() +
+  geom_segment(data = seg_df_h,
+               aes(x = x, y = y, xend = xend, yend = yend, color = col),
+               linewidth = 0.7) +
+  geom_text(data = lab_df_h,
+            aes(x = x, y = y, label = label, color = col),
+            hjust = 1,
+            size  = 3) +
+  scale_color_identity(guide = "none") +
+  coord_cartesian(clip = "off") +
+  theme_bw() +
+  theme(
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    axis.text        = element_blank(),
+    axis.ticks       = element_blank(),
+    axis.title       = element_blank(),
+    plot.margin      = margin(t = 5.5, r = 5.5, b = 5.5, l = 60, unit = "pt")
+  ) +
+  labs(title = "EpiAtlas state dendrogram (cosine distance on emissions)")
+
+p_dend
+
+ggsave("plots/epiatlas emission cosine dendrogram v2.png",
+       units  = "in",
+       width  = 9,
+       height = 6)
+
+```
+
+# State coverage of the genome
+```{r}
+# Other QC (EpiAtlas mnemonics; no dominant-mark logic)
+state_levels <- state_mnemonic_tbl$mnemonic
+cell_levels <- names(segments_gr_labeled)
+
+state_coverage_tbl <-
+  imap_dfr(segments_gr_labeled, function(gr, cell_id) {
+    tibble(cell_id = cell_id,
+           state   = gr$state,
+           bp      = as.numeric(width(gr))) %>%
+      group_by(cell_id, state) %>%
+      summarize(bp = sum(bp), .groups = "drop") %>%
+      mutate(prop = bp / sum(bp))
+  }) %>%
+  mutate(cell_id = factor(cell_id, levels = cell_levels),
+         state   = factor(state, levels = state_levels)) %>%
+  complete(cell_id, state, fill = list(bp = 0, prop = 0)) %>%
+  separate(cell_id, into = c("individual", "cell_type"), sep = "__", remove = FALSE) %>%
+  mutate(cell_type = factor(cell_type, levels = vector_celltypes))
+
+state_coverage_tbl %>%
+  ggplot(aes(x = individual, y = state, fill = prop)) +
+  geom_tile() +
+  facet_grid(rows = vars(cell_type), scales = "free_y", space = "free_y") +
+  scale_fill_viridis_c(option = "viridis", na.value = viridis::viridis(1, begin = 0, end = 0), name = "genome fraction") +
+  scale_x_discrete(expand = c(0, 0)) +
+  scale_y_discrete(expand = c(0, 0)) +
+  theme_bw() +
+  theme(
+    axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank()
+  ) +
+  labs(
+    title = "ChromHMM state composition across individuals",
+    x = "Individual",
+    y = "EpiAtlas state mnemonic"
+  )
+
+ggsave("plots/chromHMM state composition across individuals v3.png",
+       units  = "in",
+       width  = 6,
+       height = 10)
+```
+
+# Overall individual similarity
+```{r}
+state_weight_tbl <-
+  state_coverage_tbl %>%
+  group_by(cell_type, state) %>%
+  summarize(weight = median(prop), .groups = "drop")
+
+overall_jaccard_tbl <-
+  jaccard_tbl %>%
+  left_join(state_weight_tbl, by = c("cell_type", "state")) %>%
+  group_by(cell_type, individual_a, individual_b) %>%
+  summarize(
+    overall_jaccard = weighted.mean(jaccard, w = weight, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+overall_jaccard_sym_pairs_tbl <-
+  overall_jaccard_tbl %>%
+  bind_rows(
+    overall_jaccard_tbl %>%
+      transmute(
+        cell_type,
+        individual_a = individual_b,
+        individual_b = individual_a,
+        overall_jaccard
+      )
+  )
+
+individual_levels <- sort(unique(c(overall_jaccard_sym_pairs_tbl$individual_a, overall_jaccard_sym_pairs_tbl$individual_b)))
+
+overall_jaccard_sym_tbl <-
+  expand_grid(
+    cell_type = sort(unique(overall_jaccard_sym_pairs_tbl$cell_type)),
+    individual_a = individual_levels,
+    individual_b = individual_levels
+  ) %>%
+  left_join(overall_jaccard_sym_pairs_tbl, by = c("cell_type", "individual_a", "individual_b")) %>%
+  mutate(
+    overall_jaccard = if_else(individual_a == individual_b, 1, overall_jaccard),
+    individual_a = factor(individual_a, levels = individual_levels),
+    individual_b = factor(individual_b, levels = individual_levels),
+    cell_type = factor(cell_type, levels = vector_celltypes)
+  )
+
+overall_jaccard_sym_tbl %>%
+  ggplot(aes(x = individual_a, y = individual_b, fill = overall_jaccard)) +
+  geom_tile() +
+  facet_grid(cols = vars(cell_type)) +
+  coord_fixed() +
+  theme_bw() +
+  theme(
+    axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank()
+  ) +
+  scale_x_discrete(expand = c(0, 0)) +
+  scale_y_discrete(expand = c(0, 0)) +
+  scale_fill_viridis_c(
+    option = "viridis",
+    na.value = "white",
+    name = "jaccard"
+  ) +
+  labs(
+    title = "Overall cross-individual similarity (state-weighted jaccard)",
+    x = "Individual",
+    y = "Individual"
+  )
+
+ggsave(
+  "plots/overall cross-individual similarity (state-weighted jaccard) v3.png",
+  units  = "in",
+  width  = 12 * 0.8,
+  height = 6  * 0.8
+)
+
+```
+
+# -----------------------------
+# Superstates
+# -----------------------------
+```{r}
+superstate_levels <- c("Repr", "Quies", "Enh", "Tss", "Tx")
+
+superstate_map <-
+  c(
+    EnhBiv   = "Repr",
+    TssBiv   = "Repr",
+    ReprPCWk = "Repr",
+    ReprPC   = "Repr",
+
+    Quies    = "Quies",
+    Het      = "Quies",
+    `ZNF/Rpts` = "Quies",
+
+    EnhA1    = "Enh",
+    EnhA2    = "Enh",
+    EnhWk    = "Enh",
+
+    TssFlnk  = "Tss",
+    TssA     = "Tss",
+    TssFlnkD = "Tss",
+    TssFlnkU = "Tss",
+
+    EnhG1    = "Tx",
+    EnhG2    = "Tx",
+    TxWk     = "Tx",
+    Tx       = "Tx"
+  )
+
+# copy segmentations and add superstate
+segments_gr_super <-
+  segments_gr_labeled %>%
+  imap(function(gr, cell_id) {
+    state_vals <- as.character(mcols(gr)$state)
+
+    super_vals <- unname(superstate_map[state_vals])
+
+    # fail fast if there are states we didn't map
+    if (any(is.na(super_vals))) {
+      missing_states <- sort(unique(state_vals[is.na(super_vals)]))
+      stop(
+        "unmapped states in ", cell_id, ": ",
+        paste(missing_states, collapse = ", ")
+      )
+    }
+
+    mcols(gr)$superstate <- factor(super_vals, levels = superstate_levels)
+    gr
+  })
+
+state_col <- "superstate"
+all_states <- superstate_levels
+
+cell_manifest2 <-
+  tibble(cell_id = names(segments_gr_super)) %>%
+  separate(cell_id, into = c("individual", "cell_type"), sep = "__", remove = FALSE)
+
+pair_tbl_within <-
+  cell_manifest2 %>%
+  group_by(cell_type) %>%
+  summarize(individuals = list(sort(unique(individual))), .groups = "drop") %>%
+  mutate(pairs = map(individuals, function(ind_vec) make_pairs(ind_vec))) %>%
+  select(cell_type, pairs) %>%
+  unnest(pairs) %>%
+  mutate(
+    cell_id_a = paste(individual_a, cell_type, sep = "__"),
+    cell_id_b = paste(individual_b, cell_type, sep = "__")
+  )
+
+state_ranges_by_cell <-
+  imap(segments_gr_super, function(gr, cell_id) {
+    map(all_states, function(state_label) {
+      get_state_ranges(gr, state_label = state_label, state_col = state_col)
+    }) %>%
+      set_names(all_states)
+  })
+
+jaccard_tbl_super_within <-
+  pair_tbl_within %>%
+  crossing(state = all_states) %>%
+  mutate(
+    jaccard = pmap_dbl(
+      list(cell_id_a, cell_id_b, state),
+      function(cell_id_a, cell_id_b, state) {
+        gr_a <- state_ranges_by_cell[[cell_id_a]][[state]]
+        gr_b <- state_ranges_by_cell[[cell_id_b]][[state]]
+        jaccard_bp(gr_a, gr_b, empty_union_value = NA_real_)
+      }
+    )
+  ) %>%
+  transmute(
+    comparison_group = "Within cell type",
+    cell_type,
+    state,
+    individual_a,
+    individual_b,
+    jaccard
+  ) %>%
+  mutate(
+    comparison_group = factor(comparison_group, levels = c("Within cell type", "Cell type vs other 3")),
+    cell_type = factor(cell_type, levels = vector_celltypes),
+    state = factor(state, levels = all_states)
+  ) %>%
+  arrange(comparison_group, cell_type, state, individual_a, individual_b)
+
+cell_types <- sort(unique(cell_manifest2$cell_type))
+individuals <- sort(unique(cell_manifest2$individual))
+cell_ids_available <- names(segments_gr_super)
+
+pair_tbl_between_1v3 <-
+  crossing(
+    cell_type = cell_types,
+    other_cell_type = cell_types,
+    individual_a = individuals,
+    individual_b = individuals
+  ) %>%
+  filter(other_cell_type != cell_type) %>%
+  filter(individual_a != individual_b) %>%
+  mutate(
+    cell_id_a = paste(individual_a, cell_type, sep = "__"),
+    cell_id_b = paste(individual_b, other_cell_type, sep = "__")
+  ) %>%
+  filter(cell_id_a %in% cell_ids_available, cell_id_b %in% cell_ids_available) %>%
+  select(cell_type, individual_a, individual_b, cell_id_a, cell_id_b)
+
+jaccard_tbl_super_between_1v3 <-
+  pair_tbl_between_1v3 %>%
+  crossing(state = all_states) %>%
+  mutate(
+    jaccard = pmap_dbl(
+      list(cell_id_a, cell_id_b, state),
+      function(cell_id_a, cell_id_b, state) {
+        gr_a <- state_ranges_by_cell[[cell_id_a]][[state]]
+        gr_b <- state_ranges_by_cell[[cell_id_b]][[state]]
+        jaccard_bp(gr_a, gr_b, empty_union_value = NA_real_)
+      }
+    )
+  ) %>%
+  transmute(
+    comparison_group = "Cell type vs other 3",
+    cell_type,
+    state,
+    individual_a,
+    individual_b,
+    jaccard
+  ) %>%
+  mutate(
+    comparison_group = factor(comparison_group, levels = c("Within cell type", "Cell type vs other 3")),
+    cell_type = factor(cell_type, levels = vector_celltypes),
+    state = factor(state, levels = all_states)
+  ) %>%
+  arrange(comparison_group, cell_type, state, individual_a, individual_b)
+
+jaccard_tbl_super_1v3 <-
+  bind_rows(jaccard_tbl_super_within, jaccard_tbl_super_between_1v3) %>%
+  arrange(comparison_group, cell_type, state, individual_a, individual_b)
+
+plot_df_super <-
+  jaccard_tbl_super_1v3 %>%
+  filter(!is.na(jaccard)) %>%
+  mutate(
+    cell_type = factor(cell_type, levels = vector_celltypes),
+    state = factor(state, levels = all_states)
+  )
+
+plot_df_super %>%
+  ggplot(aes(x = state, y = jaccard, fill = cell_type)) +
+  geom_boxplot(
+    position = position_dodge2(width = 0.8, preserve = "single"),
+    outlier.alpha = 0.25
+  ) +
+  facet_grid(rows = vars(comparison_group)) +
+  scale_fill_manual(values = vector_celltype_colors_light) +
+  ylim(c(0, 1)) +
+  theme_bw() +
+  theme(
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor.x = element_blank()
+  ) +
+  labs(
+    title = "Jaccard similarity across individuals using superstates",
+    x = "superstate",
+    y = "jaccard index (bp intersection / bp union)",
+    fill = "cell type"
+  )
+
+ggsave("plots/chromhmm superstate jaccard within and between 1v3 v1.png",
+       units  = "in",
+       width  = 8,
+       height = 6)
+
+```
+
+
+#### STATISTICAL TESTS
+```{r}
+# ═══════════════════════════════════════════════════════════════════════
+# Statistical tests on ChromHMM Jaccard concordance
+# ═══════════════════════════════════════════════════════════════════════
+
+# -----------------------------------------------------------------------
+# 1. Wilcoxon rank-sum: within vs between, per state
+#    H0: within-cell-type Jaccard = cell-type-vs-other-3 Jaccard
+# -----------------------------------------------------------------------
+
+# test per state, pooled across cell types
+wilcox_within_vs_between <-
+  jaccard_tbl_1v3 %>%
+  filter(!is.na(jaccard)) %>%
+  group_by(state) %>%
+  summarize(
+    n_within  = sum(comparison_group == "Within cell type"),
+    n_between = sum(comparison_group == "Cell type vs other 3"),
+    median_within  = median(jaccard[comparison_group == "Within cell type"]),
+    median_between = median(jaccard[comparison_group == "Cell type vs other 3"]),
+    delta_median   = median_within - median_between,
+    p_value = wilcox.test(
+      jaccard[comparison_group == "Within cell type"],
+      jaccard[comparison_group == "Cell type vs other 3"],
+      alternative = "greater"
+    )$p.value,
+    .groups = "drop"
+  ) %>%
+  mutate(
+    p_adj = p.adjust(p_value, method = "BH"),
+    sig   = case_when(
+      p_adj < 0.001  ~ "***",
+      p_adj < 0.01   ~ "**",
+      p_adj < 0.05   ~ "*",
+      TRUE           ~ "ns"
+    ),
+    state = factor(state, levels = all_states)
+  ) %>%
+  arrange(state)
+
+print(wilcox_within_vs_between, n = 18, width = Inf)
+
+# bar plot of delta median with significance stars
+p_wilcox_delta <-
+  wilcox_within_vs_between %>%
+  ggplot(aes(x = state, y = delta_median, fill = delta_median)) +
+  geom_col(width = 0.7) +
+  geom_text(
+    aes(label = sig,
+        y     = delta_median + sign(delta_median) * 0.005),
+    size = 4,
+    vjust = ifelse(wilcox_within_vs_between$delta_median >= 0, 0, 1)
+  ) +
+  scale_fill_viridis_c(option = "viridis", name = "Δ median Jaccard") +
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.12))) +
+  theme_bw() +
+  theme(
+    axis.text.x      = element_text(angle = 45, hjust = 1),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor.x = element_blank()
+  ) +
+  labs(
+    title = "Within-cell-type vs between-cell-type Jaccard (Wilcoxon, one-sided)",
+    subtitle = "BH-adjusted: *** p < 0.001, ** p < 0.01, * p < 0.05",
+    x = "EpiAtlas state mnemonic",
+    y = "Δ median Jaccard\n(within − between)"
+  )
+
+ggsave(
+  "plots/wilcox_within_vs_between_delta_v1.png",
+  plot   = p_wilcox_delta,
+  units  = "in",
+  width  = 10,
+  height = 4,
+  dpi    = 600
+)
+
+# -----------------------------------------------------------------------
+# 2. Wilcoxon rank-sum: within vs between, per state AND per cell type
+#    (more granular — tests whether each cell type individually shows
+#     within > between for each state)
+# -----------------------------------------------------------------------
+
+wilcox_per_state_ct <-
+  jaccard_tbl_1v3 %>%
+  filter(!is.na(jaccard)) %>%
+  group_by(state, cell_type) %>%
+  summarize(
+    median_within  = median(jaccard[comparison_group == "Within cell type"]),
+    median_between = median(jaccard[comparison_group == "Cell type vs other 3"]),
+    delta_median   = median_within - median_between,
+    p_value = wilcox.test(
+      jaccard[comparison_group == "Within cell type"],
+      jaccard[comparison_group == "Cell type vs other 3"],
+      alternative = "greater"
+    )$p.value,
+    .groups = "drop"
+  ) %>%
+  mutate(
+    p_adj = p.adjust(p_value, method = "BH"),
+    sig   = case_when(
+      p_adj < 0.001  ~ "***",
+      p_adj < 0.01   ~ "**",
+      p_adj < 0.05   ~ "*",
+      TRUE           ~ "ns"
+    ),
+    state     = factor(state, levels = all_states),
+    cell_type = factor(cell_type, levels = vector_celltypes)
+  )
+
+# heatmap of delta median, annotated with sig stars
+p_wilcox_heatmap <-
+  wilcox_per_state_ct %>%
+  ggplot(aes(x = state, y = cell_type, fill = delta_median)) +
+  geom_tile() +
+  geom_text(aes(label = sig), size = 3.5) +
+  scale_fill_viridis_c(
+    option   = "viridis",
+    na.value = "white",
+    name     = "Δ median\nJaccard"
+  ) +
+  scale_x_discrete(expand = c(0, 0)) +
+  scale_y_discrete(expand = c(0, 0)) +
+  theme_bw() +
+  theme(
+    axis.text.x      = element_text(angle = 45, hjust = 1),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank()
+  ) +
+  labs(
+    title = "Within − between Jaccard per state and cell type (Wilcoxon, one-sided)",
+    subtitle = "BH-adjusted: *** p < 0.001, ** p < 0.01, * p < 0.05",
+    x = "EpiAtlas state mnemonic",
+    y = "Cell type"
+  )
+
+ggsave(
+  "plots/wilcox_within_vs_between_heatmap_v1.png",
+  plot   = p_wilcox_heatmap,
+  units  = "in",
+  width  = 10,
+  height = 3,
+  dpi    = 600
+)
+
+# -----------------------------------------------------------------------
+# 3. Kruskal-Wallis: does Jaccard differ across cell types?
+#    (within-cell-type comparisons only)
+# -----------------------------------------------------------------------
+
+kw_across_ct <-
+  jaccard_tbl_1v3 %>%
+  filter(!is.na(jaccard),
+         comparison_group == "Within cell type") %>%
+  group_by(state) %>%
+  summarize(
+    kw_stat = kruskal.test(jaccard ~ cell_type)$statistic,
+    kw_df   = kruskal.test(jaccard ~ cell_type)$parameter,
+    p_value = kruskal.test(jaccard ~ cell_type)$p.value,
+    .groups = "drop"
+  ) %>%
+  mutate(
+    p_adj = p.adjust(p_value, method = "BH"),
+    sig   = case_when(
+      p_adj < 0.001  ~ "***",
+      p_adj < 0.01   ~ "**",
+      p_adj < 0.05   ~ "*",
+      TRUE           ~ "ns"
+    ),
+    state = factor(state, levels = all_states)
+  ) %>%
+  arrange(state)
+
+print(kw_across_ct, n = 18, width = Inf)
+
+# scale the label offset to the data range so it is consistent across short and tall bars
+kw_label_offset <- 0.03 * max(kw_across_ct$kw_stat, na.rm = TRUE)
+
+p_kw <-
+  kw_across_ct %>%
+  ggplot(aes(x = state, y = kw_stat, fill = -log10(p_adj))) +
+  geom_col(width = 0.7) +
+  geom_text(
+    aes(label = sig, y = kw_stat + kw_label_offset),
+    size = 4,
+    vjust = 0
+  ) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.08))) +
+  scale_fill_viridis_c(
+    option   = "viridis",
+    na.value = "white",
+    name     = "-log10(p adj)"
+  ) +
+  theme_bw() +
+  theme(
+    axis.text.x      = element_text(angle = 45, hjust = 1),
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor.x = element_blank()
+  ) +
+  labs(
+    title = "Kruskal-Wallis: does within-cell-type Jaccard differ across cell types?",
+    subtitle = "BH-adjusted: *** p < 0.001, ** p < 0.01, * p < 0.05",
+    x = "EpiAtlas state mnemonic",
+    y = "Kruskal-Wallis χ² statistic"
+  )
+
+ggsave(
+  "plots/kruskal_wallis_across_celltypes_v1.png",
+  plot   = p_kw,
+  units  = "in",
+  width  = 10,
+  height = 4,
+  dpi    = 600
+)
+
+# -----------------------------------------------------------------------
+# 4. Post-hoc pairwise Wilcoxon for significant KW states
+#    (which cell types differ from which, for states where KW is sig?)
+# -----------------------------------------------------------------------
+
+sig_kw_states <-
+  kw_across_ct %>%
+  filter(p_adj < 0.05) %>%
+  pull(state) %>%
+  as.character()
+
+posthoc_pairwise <-
+  jaccard_tbl_1v3 %>%
+  filter(!is.na(jaccard),
+         comparison_group == "Within cell type",
+         state %in% sig_kw_states) %>%
+  group_by(state) %>%
+  summarize(
+    pairwise = list(
+      pairwise.wilcox.test(jaccard, cell_type, p.adjust.method = "BH") %>%
+        broom::tidy()
+    ),
+    .groups = "drop"
+  ) %>%
+  unnest(pairwise) %>%
+  mutate(
+    sig = case_when(
+      p.value < 0.001  ~ "***",
+      p.value < 0.01   ~ "**",
+      p.value < 0.05   ~ "*",
+      TRUE             ~ "ns"
+    ),
+    state = factor(state, levels = all_states)
+  )
+
+# print full table
+print(posthoc_pairwise, n = Inf, width = Inf)
+
+# write to disk for reference
+posthoc_pairwise %>%
+  write_csv("tables/kw_posthoc_pairwise_wilcox.csv")
+
+```
+
+
+
+
+
+

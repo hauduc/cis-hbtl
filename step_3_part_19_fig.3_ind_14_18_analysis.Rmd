@@ -1,0 +1,1891 @@
+---
+title: "Bayes illustration"
+output: html_notebook
+---
+# Set constants
+```{r}
+# Load constants
+source("source/setup.R")
+
+```
+
+# Read in files
+```{r}
+#######################################################################################################################################################################################
+#######################################################################################################################################################################################
+# Load in for MutationalPatterns
+# Unfiltered set
+# Read in data
+# VCF files (in standard cell type order)
+ind_14_18_vcf_files <- 
+  c(LC = "/projects/epigenomics3/epigenomics3_results/users/ahauduc/arp/project/modules/1/output2/H3K4me3/CEMT_175/wgs/CEMT_175.recal_filtered_snvs.vcf.gz",
+    LP = "/projects/epigenomics3/epigenomics3_results/users/ahauduc/arp/project/modules/1/output2/H3K4me3/CEMT_174/wgs/CEMT_174.recal_filtered_snvs.vcf.gz",
+    BC = "/projects/epigenomics3/epigenomics3_results/users/ahauduc/arp/project/modules/1/output2/H3K4me3/CEMT_173/wgs/CEMT_173.recal_filtered_snvs.vcf.gz",
+    SC = "/projects/epigenomics3/epigenomics3_results/users/ahauduc/arp/project/modules/1/output2/H3K4me3/CEMT_176/wgs/CEMT_176.recal_filtered_snvs.vcf.gz")
+
+# Read in all generated ind_14_18 objects from below 
+# Create tibble of object names and location of associated RDS files
+ind_14_18_object_info <- 
+  tibble(object_names = list.files(path = "objects", pattern = "^ind_14_18*") %>% str_remove(".RDS$"),
+         object_paths = list.files(path = "objects", pattern = "^ind_14_18*", full.names = TRUE))
+
+# Assign
+for (i in seq_along(rownames(ind_14_18_object_info))) {
+  
+  assign(ind_14_18_object_info$object_names[i], readRDS(ind_14_18_object_info$object_paths[i]))
+  
+}
+
+```
+
+# Manual load in VCFs
+```{r}
+# Read in VCFs manually
+ind_14_18_vcfs_grlist_manual <- 
+  future_map(ind_14_18_vcf_files, function(current_filepath) {
+    
+    fread(current_filepath, skip = "#CHROM", data.table = FALSE) %>%
+      rename("seqnames" = "#CHROM", "start" = "POS") %>% 
+      mutate(end = start, .after = start) %>% 
+      rename("ANNO" = last_col()) %>% 
+      as_granges() %>% 
+      keepSeqlevels(const_canonical_autosomes, pruning.mode = "coarse") %>% 
+      filter(FILTER == "PASS")
+    
+  }) %>% 
+  GRangesList() %>% 
+  setNames(vector_celltypes)
+
+```
+
+# Get consensus regions
+```{r}
+# Get consensus positions for SNVs shared by all VCFs
+ind_14_18_universally_shared_snp_positions <- 
+  ind_14_18_vcfs_grlist_manual$LC %>% 
+  join_overlap_intersect(ind_14_18_vcfs_grlist_manual$LP) %>% 
+  join_overlap_intersect(ind_14_18_vcfs_grlist_manual$BC) %>% 
+  join_overlap_intersect(ind_14_18_vcfs_grlist_manual$SC) %>% 
+  reduce_ranges()
+
+```
+
+# Get low quality regions
+```{r}
+# Get low quality consensus calls from your previous analysis in bp_res_calling folder
+ind_14_18_low_qual_ref_calls_consensus <- 
+  read_bed("/projects/epigenomics3/epigenomics3_results/users/ahauduc/arp/project/modules/notebook/alignment_analysis/ind_14_18_variant_analysis/bp_res_calling/Ind_14_18_low_quality_hom_ref_consensus.bed") %>%
+  keepSeqlevels(const_canonical_autosomes, pruning.mode = "coarse") %>% 
+  sort()
+
+# Get multi-call positions
+ind_14_18_multi_call_positions <- 
+  ind_14_18_vcfs_grlist_manual %>% 
+  unlist() %>% 
+  filter(str_detect(ANNO, "^1/2:*")) %>% 
+  sort() %>% 
+  reduce_ranges()
+
+# Compile all positions to exclude
+ind_14_18_positions_to_exclude <- 
+  c(ind_14_18_low_qual_ref_calls_consensus, 
+    ind_14_18_multi_call_positions) %>% 
+  sort() %>% 
+  reduce_ranges()
+
+```
+
+# MutationalPatterns read in VCFs
+```{r}
+# Convert adjacent SNVs to double/multiple base substitutions
+ind_14_18_vcfs_grlist_hardfiltered <- 
+  read_vcfs_as_granges(vcf_files = ind_14_18_vcf_files, 
+                       sample_names = vector_celltypes, 
+                       genome = "BSgenome.Hsapiens.UCSC.hg38", 
+                       group = "auto",
+                       predefined_dbs_mbs = FALSE) %>% 
+  future_map(function(x) x %>% filter(FILTER == "PASS")) %>% 
+  GRangesList()
+
+# No conversion of adjacent SNVs to double/multiple base substitutions
+ind_14_18_vcfs_grlist_no_dbs_hardfiltered <- 
+  read_vcfs_as_granges(vcf_files = ind_14_18_vcf_files, 
+                       sample_names = vector_celltypes, 
+                       genome = "BSgenome.Hsapiens.UCSC.hg38", 
+                       group = "auto",
+                       predefined_dbs_mbs = TRUE) %>% 
+  future_map(function(x) x %>% filter(FILTER == "PASS")) %>% 
+  GRangesList()
+
+```
+
+# Process into somatic (unique-to-each-cell-type) variants
+```{r}
+# Set up exclusion lists
+ind_14_18_excl_list <-
+  mclapply(vector_celltypes, function(current_celltype) {
+    
+    # Get all other cell types not including the current one
+    current_other_celltypes <- vector_celltypes %>% str_subset(current_celltype, negate = TRUE)
+    
+    # Get union of all variants in other cell types
+    c(ind_14_18_vcfs_grlist_no_dbs_hardfiltered[[current_other_celltypes[1]]], 
+      ind_14_18_vcfs_grlist_no_dbs_hardfiltered[[current_other_celltypes[2]]], 
+      ind_14_18_vcfs_grlist_no_dbs_hardfiltered[[current_other_celltypes[3]]]) %>% 
+      sort() %>% 
+      reduce_ranges()
+    
+  }, mc.cores = length(vector_celltypes)) %>% 
+  GRangesList() %>% 
+  setNames(vector_celltypes)
+
+# Remove germline and low-quality ref positions
+# Normal
+ind_14_18_vcfs_grlist_hardfiltered_somatic <- 
+  mclapply(vector_celltypes, function(current_celltype) {
+    
+    ind_14_18_vcfs_grlist_hardfiltered[[current_celltype]] %>% 
+      filter_by_non_overlaps(ind_14_18_excl_list[[current_celltype]]) %>% 
+      filter_by_non_overlaps(ind_14_18_positions_to_exclude)
+    
+  }, mc.cores = length(vector_celltypes)) %>% 
+  GRangesList() %>% 
+  setNames(vector_celltypes)
+
+# No DBS
+ind_14_18_vcfs_grlist_no_dbs_hardfiltered_somatic <- 
+  mclapply(vector_celltypes, function(current_celltype) {
+    
+    ind_14_18_vcfs_grlist_no_dbs_hardfiltered[[current_celltype]] %>% 
+      filter_by_non_overlaps(ind_14_18_excl_list[[current_celltype]]) %>% 
+      filter_by_non_overlaps(ind_14_18_positions_to_exclude)
+    
+  }, mc.cores = length(vector_celltypes)) %>% 
+  GRangesList() %>% 
+  setNames(vector_celltypes)
+```
+
+# MutationalPatterns analysis (somatic variants)
+```{r}
+# Define reference genome
+ref_genome <- "BSgenome.Hsapiens.UCSC.hg38"
+
+# Search for variant type occurences
+ind_14_18_type_occurrences_somatic <- mut_type_occurrences(ind_14_18_vcfs_grlist_hardfiltered_somatic, ref_genome)
+ind_14_18_type_occurrences_no_dbs_somatic <- mut_type_occurrences(ind_14_18_vcfs_grlist_no_dbs_hardfiltered_somatic, ref_genome)
+
+# Plot table for type occurences
+ind_14_18_type_occurrences_somatic %>% 
+  rownames_to_column() %>% 
+  rename("sample" = "rowname") %>% 
+  as_tibble() %>% 
+  gt() %>% 
+  gtsave("plots/ind_14_18_type_occurrences_somatic_gtable.html")
+# Save as PNG
+# webshot::webshot(url     = "plots/ind_14_18_type_occurrences_somatic_gtable.html",
+#                  file    = "plots/ind_14_18_type_occurrences_somatic_gtable.png",
+#                  vwidth  = 1500,  
+#                  vheight = 500,  
+#                  zoom    = 6) 
+
+# Plot table for type occurences
+ind_14_18_type_occurrences_no_dbs_somatic %>% 
+  rownames_to_column() %>% 
+  rename("sample" = "rowname") %>% 
+  as_tibble() %>% 
+  gt() %>% 
+  gtsave("plots/ind_14_18_type_occurrences_no_dbs_somatic_gtable.html")
+# Save as PNG
+# webshot::webshot(url     = "plots/ind_14_18_type_occurrences_no_dbs_somatic_gtable.html",
+#                  file    = "plots/ind_14_18_type_occurrences_no_dbs_somatic_gtable.png",
+#                  vwidth  = 1500,  
+#                  vheight = 500,  
+#                  zoom    = 6) 
+
+# 1 =======================================================================
+# Plot all mutational type occurences
+plot_spectrum(ind_14_18_type_occurrences_somatic, CT = TRUE)
+ggsave("plots/ind_14_18_type_occurrences_somatic.png",
+       units = "in",
+       dpi = 600,
+       width = 7,
+       height = 8)
+
+# 2 =======================================================================
+# Plot mutational type occurences BY CELLTYPE
+plot_spectrum(ind_14_18_type_occurrences_somatic, 
+              by = rownames(ind_14_18_type_occurrences_somatic), 
+              CT = TRUE, 
+              legend = TRUE, 
+              error_bars = "none")
+ggsave("plots/ind_14_18_type_occurrences_somatic_by_celltype.png",
+       units = "in",
+       dpi = 600,
+       width = 7,
+       height = 8)
+
+# 3 =======================================================================
+# Get mutational matrix for single bases
+ind_14_18_vcfs_grlist_hardfiltered_somatic_mutational_matrix <- 
+  mut_matrix(vcf_list = ind_14_18_vcfs_grlist_hardfiltered_somatic, ref_genome = ref_genome)
+
+# Get mutational matrix extended context 2bp
+ind_14_18_vcfs_grlist_hardfiltered_somatic_mutational_matrix_extended_context_2bp <- 
+  mut_matrix(ind_14_18_vcfs_grlist_hardfiltered_somatic, ref_genome, extension = 2)
+
+# Plot 96 base profile
+plot_96_profile(ind_14_18_vcfs_grlist_hardfiltered_somatic_mutational_matrix)
+ggsave("plots/ind_14_18_type_occurrences_somatic_96_barplot.png",
+       units = "in",
+       dpi = 600,
+       width = 14,
+       height = 7)
+
+# Plot heatmap profile of extended context
+plot_profile_heatmap(ind_14_18_vcfs_grlist_hardfiltered_somatic_mutational_matrix_extended_context_2bp, 
+                     by = rownames(ind_14_18_type_occurrences_somatic))
+ggsave("plots/ind_14_18_type_occurrences_somatic_ext_context_heatmap.png",
+       units = "in",
+       dpi = 600,
+       width = 14,
+       height = 7)
+
+# Plot river profile of extended context
+plot_river(ind_14_18_vcfs_grlist_hardfiltered_somatic_mutational_matrix_extended_context_2bp)
+ggsave("plots/ind_14_18_type_occurrences_somatic_ext_context_river.png",
+       units = "in",
+       dpi = 600,
+       width = 14,
+       height = 7)
+```
+
+# Analyze indels
+```{r}
+# Read in indel files
+ind_14_18_vcf_indel_files <- 
+  c("/projects/epigenomics3/epigenomics3_results/users/ahauduc/arp/project/modules/1/output2/H3K4me3/CEMT_175/wgs_old/CEMT_175.recal_filtered_indels.vcf.gz",
+    "/projects/epigenomics3/epigenomics3_results/users/ahauduc/arp/project/modules/1/output2/H3K4me3/CEMT_174/wgs_old/CEMT_174.recal_filtered_indels.vcf.gz",
+    "/projects/epigenomics3/epigenomics3_results/users/ahauduc/arp/project/modules/1/output2/H3K4me3/CEMT_173/wgs_old/CEMT_173.recal_filtered_indels.vcf.gz",
+    "/projects/epigenomics3/epigenomics3_results/users/ahauduc/arp/project/modules/1/output2/H3K4me3/CEMT_176/wgs_old/CEMT_176.recal_filtered_indels.vcf.gz")
+
+# MutationalPatterns read in VCFs
+# Convert adjacent SNVs to double/multiple base substitutions
+ind_14_18_vcfs_indels_grlist_hardfiltered <- 
+  read_vcfs_as_granges(vcf_files = ind_14_18_vcf_indel_files, 
+                       sample_names = vector_celltypes, 
+                       genome = "BSgenome.Hsapiens.UCSC.hg38", 
+                       group = "auto",
+                       type = "indel") %>% 
+  future_map(function(x) x %>% filter(FILTER == "PASS")) %>% 
+  GRangesList()
+
+ind_14_18_vcfs_indels_grlist_hardfiltered_context <- get_indel_context(ind_14_18_vcfs_indels_grlist_hardfiltered, ref_genome)
+
+```
+
+# Mutation phylogeny and back-calculation of cell type distances
+```{r}
+# Take manually-read-in VCFs and remove universal and low-quality-ref positions
+ind_14_18_vcfs_grlist_manual_somatic_lqrf <-
+  ind_14_18_vcfs_grlist_manual %>% 
+  future_map(function(x) x %>% filter_by_non_overlaps(ind_14_18_universally_shared_snp_positions) %>% filter_by_non_overlaps(ind_14_18_positions_to_exclude)) %>% 
+  GRangesList()
+
+# Convert somatic variant GRanges to index of somatic variants in each sample
+ind_14_18_vcfs_grlist_manual_somatic_lqrf_indices <-
+  ind_14_18_vcfs_grlist_manual_somatic_lqrf %>% 
+  future_map(function(x) x %>% as_tibble() %>% mutate(index = str_c(seqnames, start, REF, ALT, sep = "_")) %>% pull(index))
+
+# Get somatic variant matrix
+ind_14_18_som_var_index <- 
+  ind_14_18_vcfs_grlist_manual_somatic_lqrf_indices %>% 
+  unlist() %>% 
+  unname() %>% 
+  unique() %>% 
+  str_sort(numeric = TRUE) %>% 
+  as_tibble() %>% 
+  rename("index" = "value")
+
+# Create somatic variant presence matrix
+ind_14_18_som_var_matrix <- 
+  mclapply(vector_celltypes, function(current_celltype) {
+    
+    ind_14_18_som_var_index$index %in% ind_14_18_vcfs_grlist_manual_somatic_lqrf_indices[[current_celltype]]
+    
+  }, mc.cores = length(vector_celltypes)) %>% 
+  setNames(vector_celltypes) %>% 
+  bind_cols() %>% 
+  mutate(index = ind_14_18_som_var_index$index, .before = 1)
+
+```
+
+# Downstream visualization for cell type-specific variants
+```{r}
+# Create UpSet for variant presence
+# All quality ref calls, downstream filters ignored
+png(filename = str_c("plots/ind_14_18_vcfs_grlist_manual_somatic_lqrf", ".png"),
+    units     = "in",
+    res       = 600,
+    width     = 8 * 1,
+    height    = 5 * 1,
+    pointsize = 12,
+    type = "cairo")
+ind_14_18_vcfs_grlist_manual_somatic_lqrf_indices %>%
+  fromList() %>%
+  upset(order.by = "freq", keep.order = TRUE)
+dev.off()
+```
+
+# Dendextend dendrogram
+```{r}
+# Spearman
+# Create dendrogram with dendextend
+ind_14_18_som_var_matrix_cluster_spearman_complete <-
+  ind_14_18_som_var_matrix %>% 
+  select(-index) %>% 
+  cor(use = "complete.obs", method = "spearman") %>%
+  {as.dist(1 - .)} %>% 
+  hclust(method = "complete") %>%
+  as.dendrogram() %>% 
+  branches_attr_by_labels(labels = "LC", type = "any", attr = "col", vector_celltype_colors["LC"]) %>%
+  branches_attr_by_labels(labels = "LP", type = "any", attr = "col", vector_celltype_colors["LP"]) %>%
+  branches_attr_by_labels(labels = "BC", type = "any", attr = "col", vector_celltype_colors["BC"]) %>%
+  branches_attr_by_labels(labels = "SC", type = "any", attr = "col", vector_celltype_colors["SC"]) %>%
+  set("labels_cex", 0.9) %>%
+  set("branches_lwd", 2.0) %>%
+  rotate(order = labels(.) %>% factor(levels = c("SC", "BC", "LC", "LP")) %>% sort() %>% as.character())
+
+# Plot matrix clustering
+png(str_c("plots/ind_14_18_som_var_matrix_cluster_spearman_complete", ".png"),
+    units  = "in",
+    res    = 600,
+    width  = 5 * 0.85,
+    height = 6 * 0.85)
+# Main function
+ind_14_18_som_var_matrix_cluster_spearman_complete %>% plot(horiz = TRUE)
+# Device off
+dev.off()
+
+# Pearso
+# Create dendrogram with dendextend
+ind_14_18_som_var_matrix_cluster_pearson_complete <-
+  ind_14_18_som_var_matrix %>% 
+  select(-index) %>% 
+  cor(use = "complete.obs", method = "pearson") %>%
+  {as.dist(1 - .)} %>% 
+  hclust(method = "complete") %>%
+  as.dendrogram() %>% 
+  branches_attr_by_labels(labels = "LC", type = "any", attr = "col", vector_celltype_colors["LC"]) %>%
+  branches_attr_by_labels(labels = "LP", type = "any", attr = "col", vector_celltype_colors["LP"]) %>%
+  branches_attr_by_labels(labels = "BC", type = "any", attr = "col", vector_celltype_colors["BC"]) %>%
+  branches_attr_by_labels(labels = "SC", type = "any", attr = "col", vector_celltype_colors["SC"]) %>%
+  set("labels_cex", 0.9) %>%
+  set("branches_lwd", 2.0) %>%
+  rotate(order = labels(.) %>% factor(levels = c("SC", "BC", "LC", "LP")) %>% sort() %>% as.character())
+
+# Plot matrix clustering
+png(str_c("plots/ind_14_18_som_var_matrix_cluster_pearson_complete", ".png"),
+    units  = "in",
+    res    = 600,
+    width  = 5 * 0.85,
+    height = 6 * 0.85)
+# Main function
+ind_14_18_som_var_matrix_cluster_pearson_complete %>% plot(horiz = TRUE)
+# Device off
+dev.off()
+```
+
+# pvclust dendrogram
+```{r}
+# Run with pvclust
+ind_14_18_som_var_matrix_pvclust <- 
+  ind_14_18_som_var_matrix %>% 
+  select(-index) %>% 
+  pvclust(method.dist = function(x) x %>% cor(use = "complete.obs", method = "spearman") %>% {as.dist(1 - .)},
+          method.hclust = "complete",
+          use.cor = "complete.obs")
+
+# Plot
+png(str_c("plots/ind_14_18_som_var_matrix_pvclust", ".png"),
+    units  = "in",
+    res    = 600,
+    width  = 7.5,
+    height = 9.0)
+# Main function
+ind_14_18_som_var_matrix_pvclust %>% plot()
+# Device off
+dev.off()
+```
+
+# Analysis of enrichment in high-confidence intervals
+```{r}
+# Load ba objects
+# Features
+txdb_grlist_ba <- readRDS("objects/txdb_grlist_ba.RDS")
+# Bayesian theta estimates
+ba_whole_genome_anno_chr_all <- readRDS("objects/ba_whole_genome_anno_chr_all.RDS")
+
+# Get gr matrix
+ind_14_18_som_var_matrix_gr <-
+  ind_14_18_som_var_matrix %>% 
+  separate_wider_delim(cols = "index", delim = "_", names = c("seqnames", "start", "REF", "ALT")) %>% 
+  mutate(start = as.numeric(start)) %>% 
+  mutate(end = start, .after = start) %>%
+  makeGRangesFromDataFrame(keep.extra.columns = TRUE, ignore.strand = TRUE, seqinfo = seqinfo(BSgenome.Hsapiens.UCSC.hg38)) %>% 
+  keepSeqlevels(const_canonical_autosomes, pruning.mode = "coarse")
+
+# Pick out active features
+ba_promoter_or_enhancer_consistent_positions <- 
+  mclapply(vector_marks, function(current_mark) {
+    mclapply(vector_celltypes, function(current_celltype) {
+      
+      # Extract ranges in promoters or enhancers that are consistent for given mark/celltype combo
+      ba_whole_genome_anno_chr_all %>% 
+        select("promoter", "enhancer_pellacani", starts_with("bayes_category_")) %>% 
+        filter((promoter == TRUE) | (enhancer_pellacani == TRUE)) %>% 
+        filter(get(str_c("bayes_category_", current_mark, "_", current_celltype)) == "consistent") %>% 
+        reduce_ranges()
+      
+    }, mc.cores = length(vector_celltypes)) %>% setNames(vector_celltypes)
+  }, mc.cores = length(vector_marks)) %>% setNames(vector_marks)
+
+ba_promoter_consistent_positions <- 
+  mclapply(vector_marks, function(current_mark) {
+    mclapply(vector_celltypes, function(current_celltype) {
+      
+      # Extract ranges in promoters or enhancers that are consistent for given mark/celltype combo
+      ba_whole_genome_anno_chr_all %>% 
+        select("promoter", starts_with("bayes_category_")) %>% 
+        filter(promoter == TRUE) %>% 
+        filter(get(str_c("bayes_category_", current_mark, "_", current_celltype)) == "consistent") %>% 
+        reduce_ranges()
+      
+    }, mc.cores = length(vector_celltypes)) %>% setNames(vector_celltypes)
+  }, mc.cores = length(vector_marks)) %>% setNames(vector_marks)
+
+ba_enhancer_consistent_positions <- 
+  mclapply(vector_marks, function(current_mark) {
+    mclapply(vector_celltypes, function(current_celltype) {
+      
+      # Extract ranges in promoters or enhancers that are consistent for given mark/celltype combo
+      ba_whole_genome_anno_chr_all %>% 
+        select("enhancer_pellacani", starts_with("bayes_category_")) %>% 
+        filter(enhancer_pellacani == TRUE) %>% 
+        filter(get(str_c("bayes_category_", current_mark, "_", current_celltype)) == "consistent") %>% 
+        reduce_ranges()
+      
+    }, mc.cores = length(vector_celltypes)) %>% setNames(vector_celltypes)
+  }, mc.cores = length(vector_marks)) %>% setNames(vector_marks)
+
+# Look for enrichment in active regions
+ind_14_18_overlaps_theta_consistent_promoters_or_enhancers <- 
+  mclapply(vector_marks, function(current_mark) {
+    mclapply(vector_celltypes, function(current_celltype_somatic_variants) {
+      
+      # Select current somatic overlaps
+      current_somatic_variants <- ind_14_18_som_var_matrix_gr %>% filter(get(current_celltype_somatic_variants) == TRUE) %>% reduce_ranges()
+      
+      # Select different feature sets and overlap with somatic variants
+      mclapply(vector_celltypes, function(current_celltype_features) {
+        
+        # Count intersections per bp of consistent regions
+        current_feature_positions <- ba_promoter_or_enhancer_consistent_positions[[current_mark]][[current_celltype_features]]
+        
+        # Intersect
+        tibble(mark = current_mark,
+               celltype_somatic_variants = current_celltype_somatic_variants,
+               celltype_features = current_celltype_features,
+               celltype_comparison_same = (celltype_somatic_variants == celltype_features),
+               ind_14_18_somatic_variants_count = length(current_somatic_variants),
+               feature_positions_bp = current_feature_positions %>% width() %>% sum(),
+               intersect_count_somatic_variants_feature_positions = current_feature_positions %>% join_overlap_intersect(current_somatic_variants) %>% length()) %>% 
+          mutate(mark = mark %>% factor(vector_marks),
+                 celltype_somatic_variants = celltype_somatic_variants %>% factor(vector_celltypes),
+                 celltype_features = celltype_features %>% factor(vector_celltypes),
+                 celltype_comparison_same = celltype_comparison_same %>% factor(c(TRUE, FALSE))) %>% 
+          mutate(somatic_variants_per_bp_feature = intersect_count_somatic_variants_feature_positions/feature_positions_bp)
+        
+      }, mc.cores = length(vector_celltypes)) %>% do.call("bind_rows", .)
+    }, mc.cores = length(vector_celltypes)) %>% do.call("bind_rows", .)
+  }, mc.cores = length(vector_marks)) %>% do.call("bind_rows", .)
+
+# Look for enrichment in active regions
+ind_14_18_overlaps_theta_consistent_promoters <- 
+  mclapply(vector_marks, function(current_mark) {
+    mclapply(vector_celltypes, function(current_celltype_somatic_variants) {
+      
+      # Select current somatic overlaps
+      current_somatic_variants <- ind_14_18_som_var_matrix_gr %>% filter(get(current_celltype_somatic_variants) == TRUE) %>% reduce_ranges()
+      
+      # Select different feature sets and overlap with somatic variants
+      mclapply(vector_celltypes, function(current_celltype_features) {
+        
+        # Count intersections per bp of consistent regions
+        current_feature_positions <- ba_promoter_consistent_positions[[current_mark]][[current_celltype_features]]
+        
+        # Intersect
+        tibble(mark = current_mark,
+               celltype_somatic_variants = current_celltype_somatic_variants,
+               celltype_features = current_celltype_features,
+               celltype_comparison_same = (celltype_somatic_variants == celltype_features),
+               ind_14_18_somatic_variants_count = length(current_somatic_variants),
+               feature_positions_bp = current_feature_positions %>% width() %>% sum(),
+               intersect_count_somatic_variants_feature_positions = current_feature_positions %>% join_overlap_intersect(current_somatic_variants) %>% length()) %>% 
+          mutate(mark = mark %>% factor(vector_marks),
+                 celltype_somatic_variants = celltype_somatic_variants %>% factor(vector_celltypes),
+                 celltype_features = celltype_features %>% factor(vector_celltypes),
+                 celltype_comparison_same = celltype_comparison_same %>% factor(c(TRUE, FALSE))) %>% 
+          mutate(somatic_variants_per_bp_feature = intersect_count_somatic_variants_feature_positions/feature_positions_bp)
+        
+      }, mc.cores = length(vector_celltypes)) %>% do.call("bind_rows", .)
+    }, mc.cores = length(vector_celltypes)) %>% do.call("bind_rows", .)
+  }, mc.cores = length(vector_marks)) %>% do.call("bind_rows", .)
+
+# Look for enrichment in active regions
+ind_14_18_overlaps_theta_consistent_enhancers <- 
+  mclapply(vector_marks, function(current_mark) {
+    mclapply(vector_celltypes, function(current_celltype_somatic_variants) {
+      
+      # Select current somatic overlaps
+      current_somatic_variants <- ind_14_18_som_var_matrix_gr %>% filter(get(current_celltype_somatic_variants) == TRUE) %>% reduce_ranges()
+      
+      # Select different feature sets and overlap with somatic variants
+      mclapply(vector_celltypes, function(current_celltype_features) {
+        
+        # Count intersections per bp of consistent regions
+        current_feature_positions <- ba_enhancer_consistent_positions[[current_mark]][[current_celltype_features]]
+        
+        # Intersect
+        tibble(mark = current_mark,
+               celltype_somatic_variants = current_celltype_somatic_variants,
+               celltype_features = current_celltype_features,
+               celltype_comparison_same = (celltype_somatic_variants == celltype_features),
+               ind_14_18_somatic_variants_count = length(current_somatic_variants),
+               feature_positions_bp = current_feature_positions %>% width() %>% sum(),
+               intersect_count_somatic_variants_feature_positions = current_feature_positions %>% join_overlap_intersect(current_somatic_variants) %>% length()) %>% 
+          mutate(mark = mark %>% factor(vector_marks),
+                 celltype_somatic_variants = celltype_somatic_variants %>% factor(vector_celltypes),
+                 celltype_features = celltype_features %>% factor(vector_celltypes),
+                 celltype_comparison_same = celltype_comparison_same %>% factor(c(TRUE, FALSE))) %>% 
+          mutate(somatic_variants_per_bp_feature = intersect_count_somatic_variants_feature_positions/feature_positions_bp)
+        
+      }, mc.cores = length(vector_celltypes)) %>% do.call("bind_rows", .)
+    }, mc.cores = length(vector_celltypes)) %>% do.call("bind_rows", .)
+  }, mc.cores = length(vector_marks)) %>% do.call("bind_rows", .)
+
+fancy_scientific2 <- 
+  function(l) {
+    # turn in to character string in scientific notation
+    l <- format(l, scientific = TRUE)
+    # quote the part before the exponent to keep all the digits
+    l <- gsub("^(.*)e", "'\\1'e", l)
+    # turn the 'e+' into plotmath format
+    l <- gsub("e", "%*%10^", l)
+    # Remove plusses
+    l <- ifelse(str_detect(l, "^'(0|0\\.0)'%*"), "0", l)
+    # return this as an expression
+    parse(text = l)
+  }
+
+# Plot
+ind_14_18_overlaps_theta_consistent_promoters_or_enhancers %>% 
+  ggplot(aes(x = celltype_features, y = somatic_variants_per_bp_feature, fill = celltype_comparison_same)) +
+  geom_col() +
+  scale_y_continuous(labels = fancy_scientific2) +
+  scale_fill_grey() +
+  facet_grid(rows = vars(mark), cols = vars(celltype_somatic_variants)) +
+  labs(x = "cell type of features",
+       y = "somatic variants per base pair of promoter or enhancer",
+       fill = "somatic variants and features\nare of the same cell type") +
+  theme_bw()
+ggsave("plots/ind_14_18_overlaps_theta_consistent_promoters_or_enhancers.png",
+       units = "in",
+       dpi = 600,
+       width = 10,
+       height = 7.5)
+
+# Plot
+ind_14_18_overlaps_theta_consistent_promoters %>% 
+  ggplot(aes(x = celltype_features, y = somatic_variants_per_bp_feature, fill = celltype_comparison_same)) +
+  geom_col() +
+  scale_y_continuous(labels = fancy_scientific2) +
+  scale_fill_grey() +
+  facet_grid(rows = vars(mark), cols = vars(celltype_somatic_variants)) +
+  labs(x = "cell type of features",
+       y = "somatic variants per base pair of promoter",
+       fill = "somatic variants and features\nare of the same cell type") +
+  theme_bw()
+ggsave("plots/ind_14_18_overlaps_theta_consistent_promoters.png",
+       units = "in",
+       dpi = 600,
+       width = 10,
+       height = 7.5)
+
+# Plot
+ind_14_18_overlaps_theta_consistent_enhancers %>% 
+  ggplot(aes(x = celltype_features, y = somatic_variants_per_bp_feature, fill = celltype_comparison_same)) +
+  geom_col() +
+  scale_y_continuous(labels = fancy_scientific2) +
+  scale_fill_grey() +
+  facet_grid(rows = vars(mark), cols = vars(celltype_somatic_variants)) +
+  labs(x = "cell type of features",
+       y = "somatic variants per base pair of enhancer",
+       fill = "somatic variants and features\nare of the same cell type") +
+  theme_bw()
+ggsave("plots/ind_14_18_overlaps_theta_consistent_enhancers.png",
+       units = "in",
+       dpi = 600,
+       width = 10,
+       height = 7.5)
+```
+
+# Repeat the above but for peaks
+```{r}
+# Read in list_peak
+list_peak <- readRDS("objects/list_peak.RDS")
+
+# Initialize list
+ind_14_18_peaks <- list()
+# Initialize higher levels
+ind_14_18_peaks$H3K27ac  <- GRangesList()
+ind_14_18_peaks$H3K4me1  <- GRangesList()
+ind_14_18_peaks$H3K4me3  <- GRangesList()
+ind_14_18_peaks$H3K36me3 <- GRangesList()
+ind_14_18_peaks$H3K27me3 <- GRangesList()
+ind_14_18_peaks$H3K9me3  <- GRangesList()
+# H3K27ac
+ind_14_18_peaks$H3K27ac$LC  <- list_peak$H3K27ac$Individual_2_LC  %>% keepSeqlevels(const_canonical_autosomes, pruning.mode = "coarse") %>% sort()
+ind_14_18_peaks$H3K27ac$LP  <- list_peak$H3K27ac$Individual_2_LP  %>% keepSeqlevels(const_canonical_autosomes, pruning.mode = "coarse") %>% sort()
+ind_14_18_peaks$H3K27ac$BC  <- list_peak$H3K27ac$Individual_2_BC  %>% keepSeqlevels(const_canonical_autosomes, pruning.mode = "coarse") %>% sort()
+ind_14_18_peaks$H3K27ac$SC  <- list_peak$H3K27ac$Individual_2_SC  %>% keepSeqlevels(const_canonical_autosomes, pruning.mode = "coarse") %>% sort()
+# H3K4me1
+ind_14_18_peaks$H3K4me1$LC  <- list_peak$H3K4me1$Individual_2_LC  %>% keepSeqlevels(const_canonical_autosomes, pruning.mode = "coarse") %>% sort()
+ind_14_18_peaks$H3K4me1$LP  <- list_peak$H3K4me1$Individual_2_LP  %>% keepSeqlevels(const_canonical_autosomes, pruning.mode = "coarse") %>% sort()
+ind_14_18_peaks$H3K4me1$BC  <- list_peak$H3K4me1$Individual_2_BC  %>% keepSeqlevels(const_canonical_autosomes, pruning.mode = "coarse") %>% sort()
+ind_14_18_peaks$H3K4me1$SC  <- list_peak$H3K4me1$Individual_2_SC  %>% keepSeqlevels(const_canonical_autosomes, pruning.mode = "coarse") %>% sort()
+# H3K4me3
+ind_14_18_peaks$H3K4me3$LC  <- list_peak$H3K4me3$Individual_2_LC  %>% keepSeqlevels(const_canonical_autosomes, pruning.mode = "coarse") %>% sort()
+ind_14_18_peaks$H3K4me3$LP  <- list_peak$H3K4me3$Individual_2_LP  %>% keepSeqlevels(const_canonical_autosomes, pruning.mode = "coarse") %>% sort()
+ind_14_18_peaks$H3K4me3$BC  <- list_peak$H3K4me3$Individual_2_BC  %>% keepSeqlevels(const_canonical_autosomes, pruning.mode = "coarse") %>% sort()
+ind_14_18_peaks$H3K4me3$SC  <- list_peak$H3K4me3$Individual_2_SC  %>% keepSeqlevels(const_canonical_autosomes, pruning.mode = "coarse") %>% sort()
+# H3K36me3
+ind_14_18_peaks$H3K36me3$LC <- list_peak$H3K36me3$Individual_2_LC %>% keepSeqlevels(const_canonical_autosomes, pruning.mode = "coarse") %>% sort()
+ind_14_18_peaks$H3K36me3$LP <- list_peak$H3K36me3$Individual_2_LP %>% keepSeqlevels(const_canonical_autosomes, pruning.mode = "coarse") %>% sort()
+ind_14_18_peaks$H3K36me3$BC <- list_peak$H3K36me3$Individual_2_BC %>% keepSeqlevels(const_canonical_autosomes, pruning.mode = "coarse") %>% sort()
+ind_14_18_peaks$H3K36me3$SC <- list_peak$H3K36me3$Individual_2_SC %>% keepSeqlevels(const_canonical_autosomes, pruning.mode = "coarse") %>% sort()
+# H3K27me3
+ind_14_18_peaks$H3K27me3$LC <- list_peak$H3K27me3$Individual_2_LC %>% keepSeqlevels(const_canonical_autosomes, pruning.mode = "coarse") %>% sort()
+ind_14_18_peaks$H3K27me3$LP <- list_peak$H3K27me3$Individual_2_LP %>% keepSeqlevels(const_canonical_autosomes, pruning.mode = "coarse") %>% sort()
+ind_14_18_peaks$H3K27me3$BC <- list_peak$H3K27me3$Individual_2_BC %>% keepSeqlevels(const_canonical_autosomes, pruning.mode = "coarse") %>% sort()
+ind_14_18_peaks$H3K27me3$SC <- list_peak$H3K27me3$Individual_2_SC %>% keepSeqlevels(const_canonical_autosomes, pruning.mode = "coarse") %>% sort()
+# H3K9me3
+ind_14_18_peaks$H3K9me3$LC  <- list_peak$H3K9me3$Individual_2_LC  %>% keepSeqlevels(const_canonical_autosomes, pruning.mode = "coarse") %>% sort()
+ind_14_18_peaks$H3K9me3$LP  <- list_peak$H3K9me3$Individual_2_LP  %>% keepSeqlevels(const_canonical_autosomes, pruning.mode = "coarse") %>% sort()
+ind_14_18_peaks$H3K9me3$BC  <- list_peak$H3K9me3$Individual_2_BC  %>% keepSeqlevels(const_canonical_autosomes, pruning.mode = "coarse") %>% sort()
+ind_14_18_peaks$H3K9me3$SC  <- list_peak$H3K9me3$Individual_2_SC  %>% keepSeqlevels(const_canonical_autosomes, pruning.mode = "coarse") %>% sort()
+
+# Peak approach
+# Look for enrichment in consistent promoter or enhancer regions
+ind_14_18_overlaps_peaks <- 
+  mclapply(vector_marks, function(current_mark) {
+    mclapply(vector_celltypes, function(current_celltype_somatic_variants) {
+      
+      # Select current somatic overlaps
+      current_somatic_variants <- ind_14_18_som_var_matrix_gr %>% filter(get(current_celltype_somatic_variants) == TRUE) %>% reduce_ranges()
+      
+      # Select different feature sets and overlap with somatic variants
+      mclapply(vector_celltypes, function(current_celltype_features) {
+        
+        # Count intersections per bp of consistent regions
+        current_feature_positions <- ind_14_18_peaks[[current_mark]][[current_celltype_features]]
+        
+        # Intersect
+        tibble(mark = current_mark,
+               celltype_somatic_variants = current_celltype_somatic_variants,
+               celltype_features = current_celltype_features,
+               celltype_comparison_same = (celltype_somatic_variants == celltype_features),
+               ind_14_18_somatic_variants_count = length(current_somatic_variants),
+               feature_positions_bp = current_feature_positions %>% width() %>% sum(),
+               intersect_count_somatic_variants_feature_positions = current_feature_positions %>% join_overlap_intersect(current_somatic_variants) %>% length()) %>% 
+          mutate(mark = mark %>% factor(vector_marks),
+                 celltype_somatic_variants = celltype_somatic_variants %>% factor(vector_celltypes),
+                 celltype_features = celltype_features %>% factor(vector_celltypes),
+                 celltype_comparison_same = celltype_comparison_same %>% factor(c(TRUE, FALSE))) %>% 
+          mutate(somatic_variants_per_bp_feature = intersect_count_somatic_variants_feature_positions/feature_positions_bp)
+        
+      }, mc.cores = length(vector_celltypes)) %>% do.call("bind_rows", .)
+    }, mc.cores = length(vector_celltypes)) %>% do.call("bind_rows", .)
+  }, mc.cores = length(vector_marks)) %>% do.call("bind_rows", .)
+
+# Plot
+ind_14_18_overlaps_peaks %>% 
+  ggplot(aes(x = celltype_features, y = somatic_variants_per_bp_feature, fill = celltype_comparison_same)) +
+  geom_col() +
+  scale_y_continuous(labels = fancy_scientific2) +
+  scale_fill_grey() +
+  facet_grid(rows = vars(mark), cols = vars(celltype_somatic_variants)) +
+  labs(x = "cell type of features",
+       y = "somatic variants per base pair of peak",
+       fill = "somatic variants and features\nare of the same cell type") +
+  theme_bw()
+ggsave("plots/ind_14_18_overlaps_peaks.png",
+       units = "in",
+       dpi = 600,
+       width = 10,
+       height = 7.5)
+```
+
+# SC vs epithelial approach - ALL
+```{r}
+# New celltype categories
+vector_celltypes_broad <- c("epithelial", "SC")
+
+# Get gr matrix
+ind_14_18_som_var_matrix_epithelial_gr <-
+  ind_14_18_som_var_matrix %>% 
+  separate_wider_delim(cols = "index", delim = "_", names = c("seqnames", "start", "REF", "ALT")) %>% 
+  mutate(start = as.numeric(start)) %>% 
+  mutate(end = start, .after = start) %>%
+  rowwise() %>%
+  mutate(epithelial = all(c_across(c(LC, LP, BC)))) %>% 
+  ungroup() %>% 
+  makeGRangesFromDataFrame(keep.extra.columns = TRUE, ignore.strand = TRUE, seqinfo = seqinfo(BSgenome.Hsapiens.UCSC.hg38)) %>% 
+  keepSeqlevels(const_canonical_autosomes, pruning.mode = "coarse")
+
+# Function to convert to epithelial
+convert_to_epithelial <- 
+  function(feature_gr) {
+    
+    lapply(vector_marks, function(current_mark) {
+      
+      # Find epithelial positions
+      epithelial_positions <- 
+        feature_gr[[current_mark]][["LC"]] %>% 
+        join_overlap_intersect(feature_gr[[current_mark]][["LP"]]) %>% 
+        join_overlap_intersect(feature_gr[[current_mark]][["BC"]])
+      
+      # Return list
+      GRangesList("epithelial" = epithelial_positions,
+                  "SC" = feature_gr[[current_mark]][["SC"]] )
+      
+    }) %>% setNames(vector_marks)
+  }
+
+# Run on all sets
+ba_promoter_or_enhancer_consistent_positions_epithelial <-
+  ba_promoter_or_enhancer_consistent_positions %>% 
+  convert_to_epithelial()
+
+ba_promoter_consistent_positions_epithelial <-
+  ba_promoter_consistent_positions %>% 
+  convert_to_epithelial()
+
+ba_enhancer_consistent_positions_epithelial <-
+  ba_enhancer_consistent_positions %>% 
+  convert_to_epithelial()
+
+ind_14_18_peaks_epithelial <-
+  ind_14_18_peaks %>% 
+  convert_to_epithelial()
+
+# Look at overlaps
+# Peak approach
+# Look for enrichment in consistent promoter or enhancer regions
+ind_14_18_overlaps_peaks_epithelial <- 
+  mclapply(vector_marks, function(current_mark) {
+    mclapply(vector_celltypes_broad, function(current_celltype_somatic_variants) {
+      
+      # Select current somatic overlaps
+      current_somatic_variants <- ind_14_18_som_var_matrix_epithelial_gr %>% filter(get(current_celltype_somatic_variants) == TRUE) %>% reduce_ranges()
+      
+      # Select different feature sets and overlap with somatic variants
+      mclapply(vector_celltypes_broad, function(current_celltype_features) {
+        
+        # Count intersections per bp of consistent regions
+        current_feature_positions <- ind_14_18_peaks_epithelial[[current_mark]][[current_celltype_features]]
+        
+        # Intersect
+        tibble(mark = current_mark,
+               celltype_somatic_variants = current_celltype_somatic_variants,
+               celltype_features = current_celltype_features,
+               celltype_comparison_same = (celltype_somatic_variants == celltype_features),
+               ind_14_18_somatic_variants_count = length(current_somatic_variants),
+               feature_positions_bp = current_feature_positions %>% width() %>% sum(),
+               intersect_count_somatic_variants_feature_positions = current_feature_positions %>% join_overlap_intersect(current_somatic_variants) %>% length()) %>% 
+          mutate(mark = mark %>% factor(vector_marks),
+                 celltype_somatic_variants = celltype_somatic_variants %>% factor(vector_celltypes_broad),
+                 celltype_features = celltype_features %>% factor(vector_celltypes_broad),
+                 celltype_comparison_same = celltype_comparison_same %>% factor(c(TRUE, FALSE))) %>% 
+          mutate(somatic_variants_per_bp_feature = intersect_count_somatic_variants_feature_positions/feature_positions_bp)
+        
+      }, mc.cores = length(vector_celltypes_broad)) %>% do.call("bind_rows", .)
+    }, mc.cores = length(vector_celltypes_broad)) %>% do.call("bind_rows", .)
+  }, mc.cores = length(vector_marks)) %>% do.call("bind_rows", .)
+
+# Plot
+ind_14_18_overlaps_peaks_epithelial %>% 
+  ggplot(aes(x = celltype_features, y = somatic_variants_per_bp_feature, fill = celltype_comparison_same)) +
+  geom_col() +
+  scale_y_continuous(labels = fancy_scientific2) +
+  scale_fill_grey() +
+  facet_grid(rows = vars(mark), cols = vars(celltype_somatic_variants)) +
+  labs(x = "cell type of features",
+       y = "somatic variants per base pair of peak",
+       fill = "somatic variants and features\nare of the same cell type") +
+  theme_bw()
+ggsave("plots/ind_14_18_overlaps_peaks_epithelial.png",
+       units = "in",
+       dpi = 600,
+       width = 10,
+       height = 7.5)
+
+```
+
+# SC vs epithelial approach - ANY
+```{r}
+# New celltype categories
+vector_celltypes_broad <- c("epithelial", "SC")
+
+# Get gr matrix
+ind_14_18_som_var_matrix_epithelial_gr <-
+  ind_14_18_som_var_matrix %>% 
+  separate_wider_delim(cols = "index", delim = "_", names = c("seqnames", "start", "REF", "ALT")) %>% 
+  mutate(start = as.numeric(start)) %>% 
+  mutate(end = start, .after = start) %>%
+  rowwise() %>%
+  mutate(epithelial = any(c_across(c(LC, LP, BC)))) %>% 
+  ungroup() %>% 
+  makeGRangesFromDataFrame(keep.extra.columns = TRUE, ignore.strand = TRUE, seqinfo = seqinfo(BSgenome.Hsapiens.UCSC.hg38)) %>% 
+  keepSeqlevels(const_canonical_autosomes, pruning.mode = "coarse")
+
+# Function to convert to epithelial
+convert_to_epithelial <- 
+  function(feature_gr) {
+    
+    lapply(vector_marks, function(current_mark) {
+      
+      # Find epithelial positions
+      epithelial_positions <- 
+        c(feature_gr[[current_mark]][["LC"]],
+          feature_gr[[current_mark]][["LP"]],
+          feature_gr[[current_mark]][["BC"]]) %>% 
+        sort() %>% 
+        reduce_ranges()
+      
+      # Return list
+      GRangesList("epithelial" = epithelial_positions,
+                  "SC" = feature_gr[[current_mark]][["SC"]] )
+      
+    }) %>% setNames(vector_marks)
+  }
+
+# Run on all sets
+ba_promoter_or_enhancer_consistent_positions_epithelial <-
+  ba_promoter_or_enhancer_consistent_positions %>% 
+  convert_to_epithelial()
+
+ba_promoter_consistent_positions_epithelial <-
+  ba_promoter_consistent_positions %>% 
+  convert_to_epithelial()
+
+ba_enhancer_consistent_positions_epithelial <-
+  ba_enhancer_consistent_positions %>% 
+  convert_to_epithelial()
+
+ind_14_18_peaks_epithelial <-
+  ind_14_18_peaks %>% 
+  convert_to_epithelial()
+
+# Look at overlaps
+# Peak approach
+# Look for enrichment in consistent promoter or enhancer regions
+ind_14_18_overlaps_promoter_or_enhancer_epithelial <- 
+  mclapply(vector_marks, function(current_mark) {
+    mclapply(vector_celltypes_broad, function(current_celltype_somatic_variants) {
+      
+      # Select current somatic overlaps
+      current_somatic_variants <- ind_14_18_som_var_matrix_epithelial_gr %>% filter(get(current_celltype_somatic_variants) == TRUE) %>% reduce_ranges()
+      
+      # Select different feature sets and overlap with somatic variants
+      mclapply(vector_celltypes_broad, function(current_celltype_features) {
+        
+        # Count intersections per bp of consistent regions
+        current_feature_positions <- ba_promoter_or_enhancer_consistent_positions_epithelial[[current_mark]][[current_celltype_features]]
+        
+        # Intersect
+        tibble(mark = current_mark,
+               celltype_somatic_variants = current_celltype_somatic_variants,
+               celltype_features = current_celltype_features,
+               celltype_comparison_same = (celltype_somatic_variants == celltype_features),
+               ind_14_18_somatic_variants_count = length(current_somatic_variants),
+               feature_positions_bp = current_feature_positions %>% width() %>% sum(),
+               intersect_count_somatic_variants_feature_positions = current_feature_positions %>% join_overlap_intersect(current_somatic_variants) %>% length()) %>% 
+          mutate(mark = mark %>% factor(vector_marks),
+                 celltype_somatic_variants = celltype_somatic_variants %>% factor(vector_celltypes_broad),
+                 celltype_features = celltype_features %>% factor(vector_celltypes_broad),
+                 celltype_comparison_same = celltype_comparison_same %>% factor(c(TRUE, FALSE))) %>% 
+          mutate(somatic_variants_per_bp_feature = intersect_count_somatic_variants_feature_positions/feature_positions_bp)
+        
+      }, mc.cores = length(vector_celltypes_broad)) %>% do.call("bind_rows", .)
+    }, mc.cores = length(vector_celltypes_broad)) %>% do.call("bind_rows", .)
+  }, mc.cores = length(vector_marks)) %>% do.call("bind_rows", .)
+
+# Plot
+ind_14_18_overlaps_promoter_or_enhancer_epithelial %>% 
+  ggplot(aes(x = celltype_features, y = somatic_variants_per_bp_feature, fill = celltype_comparison_same)) +
+  geom_col() +
+  scale_y_continuous(labels = fancy_scientific2) +
+  scale_fill_grey() +
+  facet_grid(rows = vars(mark), cols = vars(celltype_somatic_variants)) +
+  labs(x = "cell type of features",
+       y = "somatic variants per base pair of promoter or enhancer",
+       fill = "somatic variants and features\nare of the same cell type") +
+  theme_bw()
+ggsave("plots/ind_14_18_overlaps_promoter_or_enhancer_epithelial_any.png",
+       units = "in",
+       dpi = 600,
+       width = 10,
+       height = 7.5)
+
+# Look at overlaps
+# Peak approach
+# Look for enrichment in consistent promoter or enhancer regions
+ind_14_18_overlaps_promoter_epithelial <- 
+  mclapply(vector_marks, function(current_mark) {
+    mclapply(vector_celltypes_broad, function(current_celltype_somatic_variants) {
+      
+      # Select current somatic overlaps
+      current_somatic_variants <- ind_14_18_som_var_matrix_epithelial_gr %>% filter(get(current_celltype_somatic_variants) == TRUE) %>% reduce_ranges()
+      
+      # Select different feature sets and overlap with somatic variants
+      mclapply(vector_celltypes_broad, function(current_celltype_features) {
+        
+        # Count intersections per bp of consistent regions
+        current_feature_positions <- ba_promoter_consistent_positions_epithelial[[current_mark]][[current_celltype_features]]
+        
+        # Intersect
+        tibble(mark = current_mark,
+               celltype_somatic_variants = current_celltype_somatic_variants,
+               celltype_features = current_celltype_features,
+               celltype_comparison_same = (celltype_somatic_variants == celltype_features),
+               ind_14_18_somatic_variants_count = length(current_somatic_variants),
+               feature_positions_bp = current_feature_positions %>% width() %>% sum(),
+               intersect_count_somatic_variants_feature_positions = current_feature_positions %>% join_overlap_intersect(current_somatic_variants) %>% length()) %>% 
+          mutate(mark = mark %>% factor(vector_marks),
+                 celltype_somatic_variants = celltype_somatic_variants %>% factor(vector_celltypes_broad),
+                 celltype_features = celltype_features %>% factor(vector_celltypes_broad),
+                 celltype_comparison_same = celltype_comparison_same %>% factor(c(TRUE, FALSE))) %>% 
+          mutate(somatic_variants_per_bp_feature = intersect_count_somatic_variants_feature_positions/feature_positions_bp)
+        
+      }, mc.cores = length(vector_celltypes_broad)) %>% do.call("bind_rows", .)
+    }, mc.cores = length(vector_celltypes_broad)) %>% do.call("bind_rows", .)
+  }, mc.cores = length(vector_marks)) %>% do.call("bind_rows", .)
+
+# Plot
+ind_14_18_overlaps_promoter_epithelial %>% 
+  ggplot(aes(x = celltype_features, y = somatic_variants_per_bp_feature, fill = celltype_comparison_same)) +
+  geom_col() +
+  scale_y_continuous(labels = fancy_scientific2) +
+  scale_fill_grey() +
+  facet_grid(rows = vars(mark), cols = vars(celltype_somatic_variants)) +
+  labs(x = "cell type of features",
+       y = "somatic variants per base pair of promoter",
+       fill = "somatic variants and features\nare of the same cell type") +
+  theme_bw()
+ggsave("plots/ind_14_18_overlaps_promoter_epithelial_any.png",
+       units = "in",
+       dpi = 600,
+       width = 10,
+       height = 7.5)
+
+# Look at overlaps
+# Peak approach
+# Look for enrichment in consistent promoter or enhancer regions
+ind_14_18_overlaps_enhancer_epithelial <- 
+  mclapply(vector_marks, function(current_mark) {
+    mclapply(vector_celltypes_broad, function(current_celltype_somatic_variants) {
+      
+      # Select current somatic overlaps
+      current_somatic_variants <- ind_14_18_som_var_matrix_epithelial_gr %>% filter(get(current_celltype_somatic_variants) == TRUE) %>% reduce_ranges()
+      
+      # Select different feature sets and overlap with somatic variants
+      mclapply(vector_celltypes_broad, function(current_celltype_features) {
+        
+        # Count intersections per bp of consistent regions
+        current_feature_positions <- ba_enhancer_consistent_positions_epithelial[[current_mark]][[current_celltype_features]]
+        
+        # Intersect
+        tibble(mark = current_mark,
+               celltype_somatic_variants = current_celltype_somatic_variants,
+               celltype_features = current_celltype_features,
+               celltype_comparison_same = (celltype_somatic_variants == celltype_features),
+               ind_14_18_somatic_variants_count = length(current_somatic_variants),
+               feature_positions_bp = current_feature_positions %>% width() %>% sum(),
+               intersect_count_somatic_variants_feature_positions = current_feature_positions %>% join_overlap_intersect(current_somatic_variants) %>% length()) %>% 
+          mutate(mark = mark %>% factor(vector_marks),
+                 celltype_somatic_variants = celltype_somatic_variants %>% factor(vector_celltypes_broad),
+                 celltype_features = celltype_features %>% factor(vector_celltypes_broad),
+                 celltype_comparison_same = celltype_comparison_same %>% factor(c(TRUE, FALSE))) %>% 
+          mutate(somatic_variants_per_bp_feature = intersect_count_somatic_variants_feature_positions/feature_positions_bp)
+        
+      }, mc.cores = length(vector_celltypes_broad)) %>% do.call("bind_rows", .)
+    }, mc.cores = length(vector_celltypes_broad)) %>% do.call("bind_rows", .)
+  }, mc.cores = length(vector_marks)) %>% do.call("bind_rows", .)
+
+# Plot
+ind_14_18_overlaps_enhancer_epithelial %>% 
+  ggplot(aes(x = celltype_features, y = somatic_variants_per_bp_feature, fill = celltype_comparison_same)) +
+  geom_col() +
+  scale_y_continuous(labels = fancy_scientific2) +
+  scale_fill_grey() +
+  facet_grid(rows = vars(mark), cols = vars(celltype_somatic_variants)) +
+  labs(x = "cell type of features",
+       y = "somatic variants per base pair of enhancer",
+       fill = "somatic variants and features\nare of the same cell type") +
+  theme_bw()
+ggsave("plots/ind_14_18_overlaps_enhancer_epithelial_any.png",
+       units = "in",
+       dpi = 600,
+       width = 10,
+       height = 7.5)
+
+# Look at overlaps
+# Peak approach
+# Look for enrichment in consistent promoter or enhancer regions
+ind_14_18_overlaps_peaks_epithelial <- 
+  mclapply(vector_marks, function(current_mark) {
+    mclapply(vector_celltypes_broad, function(current_celltype_somatic_variants) {
+      
+      # Select current somatic overlaps
+      current_somatic_variants <- ind_14_18_som_var_matrix_epithelial_gr %>% filter(get(current_celltype_somatic_variants) == TRUE) %>% reduce_ranges()
+      
+      # Select different feature sets and overlap with somatic variants
+      mclapply(vector_celltypes_broad, function(current_celltype_features) {
+        
+        # Count intersections per bp of consistent regions
+        current_feature_positions <- ind_14_18_peaks_epithelial[[current_mark]][[current_celltype_features]]
+        
+        # Intersect
+        tibble(mark = current_mark,
+               celltype_somatic_variants = current_celltype_somatic_variants,
+               celltype_features = current_celltype_features,
+               celltype_comparison_same = (celltype_somatic_variants == celltype_features),
+               ind_14_18_somatic_variants_count = length(current_somatic_variants),
+               feature_positions_bp = current_feature_positions %>% width() %>% sum(),
+               intersect_count_somatic_variants_feature_positions = current_feature_positions %>% join_overlap_intersect(current_somatic_variants) %>% length()) %>% 
+          mutate(mark = mark %>% factor(vector_marks),
+                 celltype_somatic_variants = celltype_somatic_variants %>% factor(vector_celltypes_broad),
+                 celltype_features = celltype_features %>% factor(vector_celltypes_broad),
+                 celltype_comparison_same = celltype_comparison_same %>% factor(c(TRUE, FALSE))) %>% 
+          mutate(somatic_variants_per_bp_feature = intersect_count_somatic_variants_feature_positions/feature_positions_bp)
+        
+      }, mc.cores = length(vector_celltypes_broad)) %>% do.call("bind_rows", .)
+    }, mc.cores = length(vector_celltypes_broad)) %>% do.call("bind_rows", .)
+  }, mc.cores = length(vector_marks)) %>% do.call("bind_rows", .)
+
+# Plot
+ind_14_18_overlaps_peaks_epithelial %>% 
+  ggplot(aes(x = celltype_features, y = somatic_variants_per_bp_feature, fill = celltype_comparison_same)) +
+  geom_col() +
+  scale_y_continuous(labels = fancy_scientific2) +
+  scale_fill_grey() +
+  facet_grid(rows = vars(mark), cols = vars(celltype_somatic_variants)) +
+  labs(x = "cell type of features",
+       y = "somatic variants per base pair of peak",
+       fill = "somatic variants and features\nare of the same cell type") +
+  theme_bw()
+ggsave("plots/ind_14_18_overlaps_peaks_epithelial_any.png",
+       units = "in",
+       dpi = 600,
+       width = 10,
+       height = 7.5)
+```
+
+# Analysis (histogram?) of variant quality score distributions, germline vs somatic
+# Quantify number in each category
+# Plot distribution
+```{r}
+# Reprocess manual variants for easier analysis of variant frequencies
+ind_14_18_vcfs_grlist_manual_allelic <- 
+  ind_14_18_vcfs_grlist_manual %>% 
+  map(function(x) x %>% 
+        filter_by_non_overlaps(ind_14_18_positions_to_exclude) %>% 
+        as_tibble() %>% 
+        separate_wider_delim(cols = ANNO, 
+                             delim = ":", 
+                             names = 
+                               .$FORMAT %>% 
+                               unique() %>% 
+                               str_split(pattern = ":") %>% 
+                               pluck(1)) %>% 
+        separate_wider_delim(cols = AD,
+                             delim = ",",
+                             names = c("AD_REF", "AD_ALT")) %>% 
+        mutate(variant_zygosity = case_when(GT == "1/1" ~ "homozygous",
+                                            GT == "0/1" ~ "heterozygous"), .after = GT) %>% 
+        mutate(AD_REF = AD_REF %>% as.integer(), 
+               AD_ALT = AD_ALT %>% as.integer(), 
+               DP = DP %>% as.integer(), 
+               GQ = GQ %>% as.integer()) %>% 
+        mutate(FRAC_ALT = AD_ALT/DP, .after = AD_ALT) %>% 
+        as_granges()) %>% 
+  GRangesList()
+
+# Prep variants for plotting
+ind_14_18_vcfs_grlist_manual_allelic_prepped <-
+  ind_14_18_vcfs_grlist_manual_allelic %>% 
+  map(function(x) x %>% 
+        join_overlap_left(ind_14_18_universally_shared_snp_positions %>% mutate(is_somatic = FALSE)) %>% 
+        mutate(is_somatic = case_when(is_somatic %>% is.na() ~ TRUE, is_somatic == FALSE ~ FALSE)) %>% 
+        as_tibble()) %>% 
+  bind_rows(.id = "celltype") %>% 
+  mutate(celltype = celltype %>% factor(vector_celltypes),
+         variant_type = case_when(is_somatic == TRUE  ~ "somatic",
+                                  is_somatic == FALSE ~ "germline") %>% factor(c("germline", "somatic")))
+
+
+# Plot all variants as allele fraction histograms
+ind_14_18_vcfs_grlist_manual_allelic_prepped %>% 
+  filter(variant_type == "germline") %>% 
+  ggplot(aes(x = FRAC_ALT, fill = variant_zygosity)) +
+  geom_histogram(bins = 30) +
+  scale_y_continuous(labels = fancy_scientific2) +
+  facet_grid(rows = vars(celltype), cols = vars(variant_type)) +
+  theme_bw() +
+  labs(x = "read fraction alt at variant",
+       y = element_blank(),
+       fill = "variant zygosity")
+ggsave("plots/ind_14_18_freq_hist_germline.png",
+       units = "in",
+       dpi = 600,
+       width = 7,
+       height = 7)
+
+ind_14_18_vcfs_grlist_manual_allelic_prepped %>% 
+  filter(variant_type == "somatic") %>% 
+  ggplot(aes(x = FRAC_ALT, fill = variant_zygosity)) +
+  geom_histogram(bins = 30) +
+  scale_y_continuous(labels = fancy_scientific2) +
+  facet_grid(rows = vars(celltype), cols = vars(variant_type)) +
+  theme_bw() +
+  labs(x = "read fraction alt at variant",
+       y = element_blank(),
+       fill = "variant zygosity")
+ggsave("plots/ind_14_18_freq_hist_somatic.png",
+       units = "in",
+       dpi = 600,
+       width = 7,
+       height = 7)
+
+# Wow, there are a lot of homozygous variants that differ between cell types of ind_14_18
+# Can you look at some examples of these in detail on BAM alignments?
+```
+
+# Plot Gviz examples
+```{r}
+# Get BAM files
+ind_14_18_wgs_bam_files <- 
+  c(LC = "/projects/epigenomics3/epigenomics3_results/users/ahauduc/arp/project/modules/1/output2/H3K4me3/CEMT_175/wgs/CEMT_175.wgs.dedup.recal.bam",
+    LP = "/projects/epigenomics3/epigenomics3_results/users/ahauduc/arp/project/modules/1/output2/H3K4me3/CEMT_174/wgs/CEMT_174.wgs.dedup.recal.bam",
+    BC = "/projects/epigenomics3/epigenomics3_results/users/ahauduc/arp/project/modules/1/output2/H3K4me3/CEMT_173/wgs/CEMT_173.wgs.dedup.recal.bam",
+    SC = "/projects/epigenomics3/epigenomics3_results/users/ahauduc/arp/project/modules/1/output2/H3K4me3/CEMT_176/wgs/CEMT_176.wgs.dedup.recal.bam")
+
+# Gviz constants
+gviz_genome                  <- readRDS("objects/gviz_genome.RDS")
+gviz_cyto_bands              <- readRDS("objects/gviz_cyto_bands.RDS")
+gviz_biomart_hg38_genes      <- readRDS("objects/gviz_biomart_hg38_genes.RDS")
+
+# knownGenes
+knownGenes <- 
+  GeneRegionTrack(TxDb.Hsapiens.UCSC.hg38.knownGene, 
+                  name = "knownGene", 
+                  showId = TRUE, 
+                  transcriptAnnotation = "symbol",
+                  geneSymbol = TRUE)
+
+# Gviz function
+gviz_plot_ind_14_18_wgs_bams_at_point <- 
+  function(visualization_center_point, visualization_radius, highlight_radius = 0) {
+    
+    # Get plotting window
+    visualization_range <- 
+      as_granges(data.frame(seqnames = visualization_center_point %>% seqnames() %>% as.character(),
+                            start    = visualization_center_point %>% start()    %>% `-`(visualization_radius),
+                            end      = visualization_center_point %>% start()    %>% `+`(visualization_radius),
+                            strand   = visualization_center_point %>% strand()   %>% as.character()))
+    
+    ############################################################################################################################################################
+    # Gviz plotTracks main command
+    plotTracks(chromosome = visualization_range %>% seqnames() %>% as.character(),
+               from =       visualization_range %>% start(),
+               to =         visualization_range %>% end(),
+               
+               ####
+               # Data track list to plot with plotTracks
+               trackList = list(
+                 
+                 # Ideogram
+                 IdeogramTrack(chromosome = visualization_range %>% seqnames() %>% as.character(),
+                               genome = gviz_genome,
+                               bands = gviz_cyto_bands),
+                 
+                 # Genome Axis
+                 GenomeAxisTrack(),
+                 
+                 ###
+                 ### Sample data tracks overlaying histone mod peaks with variant calls
+                 ### Highlight all sample datatracks as well with the correct highlight width
+                 HighlightTrack(chromosome = visualization_range %>% seqnames() %>% as.character(),
+                                start = visualization_center_point %>% start() %>% `-`(highlight_radius),
+                                end   = visualization_center_point %>% end()   %>% `+`(highlight_radius),
+                                inBackground = FALSE,
+                                col  = "black",
+                                fill = NA,
+                                trackList = list(
+                                  
+                                  ### Read alignments
+                                  # LC
+                                  AlignmentsTrack(ind_14_18_wgs_bam_files["LC"], 
+                                                  name = "LC", 
+                                                  isPaired = TRUE, 
+                                                  type = "coverage", 
+                                                  background.title = visualization_center_point %>% `$`("LC") %>% if_else("#333333", "#aaaaaa")),
+                                  
+                                  # LP
+                                  AlignmentsTrack(ind_14_18_wgs_bam_files["LP"], 
+                                                  name = "LP", 
+                                                  isPaired = TRUE, 
+                                                  type = "coverage", 
+                                                  background.title = visualization_center_point %>% `$`("LP") %>% if_else("#333333", "#aaaaaa")),
+                                  
+                                  # BC
+                                  AlignmentsTrack(ind_14_18_wgs_bam_files["BC"], 
+                                                  name = "BC", 
+                                                  isPaired = TRUE, 
+                                                  type = "coverage", 
+                                                  background.title = visualization_center_point %>% `$`("BC") %>% if_else("#333333", "#aaaaaa")),
+                                  
+                                  # SC
+                                  AlignmentsTrack(ind_14_18_wgs_bam_files["SC"], 
+                                                  name = "SC", isPaired = TRUE, 
+                                                  type = "coverage", 
+                                                  background.title = visualization_center_point %>% `$`("SC") %>% if_else("#333333", "#aaaaaa")),
+                                  
+                                  # DNA sequence track
+                                  SequenceTrack(Hsapiens, chromosome = as.character(seqnames(visualization_range))))),
+                 # Genes
+                 knownGenes
+                 
+               ))
+  }
+
+################################################################################################################################################
+# Plot 
+# Random 100
+vector_random_indices <- ind_14_18_som_var_matrix_gr %>% seq_along() %>% sample(100)
+
+# Plot random 100
+mclapply(vector_random_indices, function(i) {
+  
+  png(str_c("plots_gviz/ind_14_18_var_bam_plot_", as.character(seqnames(ind_14_18_som_var_matrix_gr[i])), "_", start(ind_14_18_som_var_matrix_gr[i]), "_", 
+            ind_14_18_som_var_matrix_gr[i]$REF, "_",  ind_14_18_som_var_matrix_gr[i]$ALT, ".png"),
+      units  = "in",
+      res    = 600,
+      width  = 20 * 0.6,
+      height = 10 * 0.6)
+  
+  # Plot
+  gviz_plot_ind_14_18_wgs_bams_at_point(ind_14_18_som_var_matrix_gr[i], visualization_radius = 20)
+  
+  # Device off
+  dev.off()
+  
+}, mc.cores = 120)
+```
+
+# Priotitize somatic variants by difference in ALT/(ALT+REF) ratio across cell types
+```{r}
+# Create consensus somatic variants with per-individual read depths
+# Read in subsetted bp_res calls
+ind_14_18_bp_res_subsetted_beds <- 
+  c(LC = "data/CEMT_175.recal.bp_resolution.subsetted.bed",
+    LP = "data/CEMT_174.recal.bp_resolution.subsetted.bed",
+    BC = "data/CEMT_173.recal.bp_resolution.subsetted.bed",
+    SC = "data/CEMT_176.recal.bp_resolution.subsetted.bed")
+
+# Turn to GRanges, pulling out the important ANNO values
+ind_14_18_bp_res_subsetted_grs <-
+  lapply(vector_celltypes, function(current_celltype) {
+    
+    ind_14_18_bp_res_subsetted_beds %>% 
+      `[`(current_celltype) %>% 
+      read_tsv(col_names = c("seqnames", "start", "end", "ID", "QUAL", "REF", "ALT", "FILTER", "INFO", "FORMAT", "ANNO"), progress = FALSE, show_col_types = FALSE) %>% 
+      mutate(ANNO_v2 = ANNO %>% str_extract("^[:digit:]{1}[:graph:]{1}[:digit:]{1}:[:digit:]+,[:digit:]+,[:digit:]+:[:digit:]+:[:digit:]+")) %>%
+      separate_wider_delim(cols = ANNO_v2, 
+                           delim = ":", 
+                           names = c("GT", "AD", "DP", "GQ")) %>% 
+      separate_wider_delim(cols = AD,
+                           delim = ",",
+                           names = c("AD_REF", "AD_ALT", "AD_OTHER")) %>% 
+      mutate(AD_REF = AD_REF %>% as.integer(), 
+             AD_ALT = AD_ALT %>% as.integer(), 
+             DP = DP %>% as.integer(), 
+             GQ = GQ %>% as.integer()) %>% 
+      mutate(FRAC_ALT = AD_ALT/DP, .after = AD_ALT) %>% 
+      select(c(seqnames, start, end, ID, QUAL, REF, ALT, GT, AD_REF, AD_ALT, FRAC_ALT, DP, GQ)) %>% 
+      rename_with(function(x) str_c(current_celltype, "_", x), .cols = ID:GQ) %>% 
+      makeGRangesFromDataFrame(keep.extra.columns = TRUE, ignore.strand = TRUE, seqinfo = seqinfo(BSgenome.Hsapiens.UCSC.hg38), starts.in.df.are.0based = TRUE) %>% 
+      keepSeqlevels(const_canonical_autosomes, pruning.mode = "coarse") %>% 
+      sort()
+    
+  }) %>%
+  setNames(vector_celltypes)
+
+# Annotate the matrix_gr with full sample information from all 
+ind_14_18_som_var_matrix_gr_all_anno <-
+  ind_14_18_som_var_matrix_gr %>% 
+  join_overlap_left(ind_14_18_bp_res_subsetted_grs[["LC"]]) %>% 
+  join_overlap_left(ind_14_18_bp_res_subsetted_grs[["LP"]]) %>% 
+  join_overlap_left(ind_14_18_bp_res_subsetted_grs[["BC"]]) %>% 
+  join_overlap_left(ind_14_18_bp_res_subsetted_grs[["SC"]]) 
+
+# Add definition columns that prioritize specific complete examples
+ind_14_18_som_var_matrix_gr_all_anno_prepped <-
+  ind_14_18_som_var_matrix_gr_all_anno %>% 
+  as_tibble() %>% 
+  drop_na() %>% 
+  rowwise() %>% 
+  mutate(LC_prevalence_score = sum(abs(LC_FRAC_ALT - LP_FRAC_ALT), abs(LC_FRAC_ALT - BC_FRAC_ALT), abs(LC_FRAC_ALT - SC_FRAC_ALT)),
+         LP_prevalence_score = sum(abs(LP_FRAC_ALT - LC_FRAC_ALT), abs(LP_FRAC_ALT - BC_FRAC_ALT), abs(LP_FRAC_ALT - SC_FRAC_ALT)),
+         BC_prevalence_score = sum(abs(BC_FRAC_ALT - LC_FRAC_ALT), abs(BC_FRAC_ALT - LP_FRAC_ALT), abs(BC_FRAC_ALT - SC_FRAC_ALT)),
+         SC_prevalence_score = sum(abs(SC_FRAC_ALT - LC_FRAC_ALT), abs(SC_FRAC_ALT - LP_FRAC_ALT), abs(SC_FRAC_ALT - BC_FRAC_ALT)),
+         frac_alt_LC_vs_LP = abs(LC_FRAC_ALT - LP_FRAC_ALT),
+         frac_alt_LC_vs_BC = abs(LC_FRAC_ALT - BC_FRAC_ALT),
+         frac_alt_LC_vs_SC = abs(LC_FRAC_ALT - SC_FRAC_ALT),
+         frac_alt_LP_vs_BC = abs(LP_FRAC_ALT - BC_FRAC_ALT),
+         frac_alt_LP_vs_SC = abs(LP_FRAC_ALT - SC_FRAC_ALT),
+         frac_alt_BC_vs_SC = abs(BC_FRAC_ALT - SC_FRAC_ALT)) %>% 
+  ungroup() %>% 
+  mutate(all_GQ_over_30 = (LC_GQ >= 30) & (LP_GQ >= 30) & (BC_GQ >= 30) & (SC_GQ >= 30),
+         all_DP_over_10 = (LC_DP >= 10) & (LP_DP >= 10) & (BC_DP >= 10) & (SC_DP >= 10),
+         overall_depth = LC_DP + LP_DP + BC_DP + SC_DP) %>% 
+  filter(all_GQ_over_30 == TRUE) %>% 
+  filter(all_DP_over_10 == TRUE)
+
+# LC
+ind_14_18_som_var_matrix_gr_all_anno_prepped_LC <- 
+  ind_14_18_som_var_matrix_gr_all_anno_prepped %>% 
+  arrange(desc(LC_prevalence_score)) %>% 
+  as_granges()
+
+# LP
+ind_14_18_som_var_matrix_gr_all_anno_prepped_LP <- 
+  ind_14_18_som_var_matrix_gr_all_anno_prepped %>% 
+  arrange(desc(LP_prevalence_score)) %>% 
+  as_granges()
+
+# BC
+ind_14_18_som_var_matrix_gr_all_anno_prepped_BC <- 
+  ind_14_18_som_var_matrix_gr_all_anno_prepped %>% 
+  arrange(desc(BC_prevalence_score)) %>% 
+  as_granges()
+
+# SC
+ind_14_18_som_var_matrix_gr_all_anno_prepped_SC <- 
+  ind_14_18_som_var_matrix_gr_all_anno_prepped %>% 
+  arrange(desc(SC_prevalence_score)) %>% 
+  as_granges()
+
+# Plot top 250
+mclapply(1:500, function(i) {
+  
+  # LC
+  png(str_c("plots_gviz/ind_14_18_var_bam_plot_LC_prevalent_rank_", str_pad(i, width = 4, side = "left", pad = 0), "_", ind_14_18_som_var_matrix_gr_all_anno_prepped_LC[i]$LC_ID, ".png"),
+      units  = "in",
+      res    = 600,
+      width  = 20 * 0.6,
+      height = 10 * 0.6)
+  # Plot
+  gviz_plot_ind_14_18_wgs_bams_at_point(ind_14_18_som_var_matrix_gr_all_anno_prepped_LC[i], visualization_radius = 20)
+  # Device off
+  dev.off()
+  
+  # LP
+  png(str_c("plots_gviz/ind_14_18_var_bam_plot_LP_prevalent_rank_", str_pad(i, width = 4, side = "left", pad = 0), "_", ind_14_18_som_var_matrix_gr_all_anno_prepped_LP[i]$LP_ID, ".png"),
+      units  = "in",
+      res    = 600,
+      width  = 20 * 0.6,
+      height = 10 * 0.6)
+  # Plot
+  gviz_plot_ind_14_18_wgs_bams_at_point(ind_14_18_som_var_matrix_gr_all_anno_prepped_LP[i], visualization_radius = 20)
+  # Device off
+  dev.off()
+  
+  # BC
+  png(str_c("plots_gviz/ind_14_18_var_bam_plot_BC_prevalent_rank_", str_pad(i, width = 4, side = "left", pad = 0), "_", ind_14_18_som_var_matrix_gr_all_anno_prepped_BC[i]$BC_ID, ".png"),
+      units  = "in",
+      res    = 600,
+      width  = 20 * 0.6,
+      height = 10 * 0.6)
+  # Plot
+  gviz_plot_ind_14_18_wgs_bams_at_point(ind_14_18_som_var_matrix_gr_all_anno_prepped_BC[i], visualization_radius = 20)
+  # Device off
+  dev.off()
+  
+  # SC
+  png(str_c("plots_gviz/ind_14_18_var_bam_plot_SC_prevalent_rank_", str_pad(i, width = 4, side = "left", pad = 0), "_", ind_14_18_som_var_matrix_gr_all_anno_prepped_SC[i]$SC_ID, ".png"),
+      units  = "in",
+      res    = 600,
+      width  = 20 * 0.6,
+      height = 10 * 0.6)
+  # Plot
+  gviz_plot_ind_14_18_wgs_bams_at_point(ind_14_18_som_var_matrix_gr_all_anno_prepped_SC[i], visualization_radius = 20)
+  # Device off
+  dev.off()
+  
+}, mc.cores = 120)
+```
+
+# Plot top hit stats
+```{r}
+# Prep showing 1 v 3 comparisons on cell types
+ind_14_18_som_var_matrix_gr_all_anno_prepped_comparisons <-
+  ind_14_18_som_var_matrix_gr_all_anno_prepped %>% 
+  select(starts_with("frac_alt")) %>% 
+  pivot_longer(cols = everything(), 
+               names_to = "comparison", 
+               values_to = "difference_in_alt_fraction", 
+               names_transform = function(x) x %>% str_remove("^frac_alt_") %>% str_replace_all("_", " ")) %>% 
+  mutate(comparison = comparison %>% factor(c("LC vs LP", "LC vs BC", "LC vs SC", "LP vs BC", "LP vs SC", "BC vs SC")))
+
+# Plot
+ind_14_18_som_var_matrix_gr_all_anno_prepped_comparisons %>% 
+  ggplot(aes(x = comparison, y = difference_in_alt_fraction)) + 
+  geom_boxplot() +
+  theme_bw() +
+  labs(x = "cell type comparison",
+       y = "difference in alt allele fraction at called somatic variant")
+ggsave("plots/ind_14_18_SC_vs_other_frac_alt.png",
+       units = "in",
+       dpi = 600,
+       height = 5,
+       width = 5)
+
+ind_14_18_som_var_matrix_gr_all_anno_prepped_indiv_top <- 
+  ind_14_18_som_var_matrix_gr_all_anno_prepped %>% 
+  select(seqnames, start, end, width, strand, LC, LP, BC, SC, LC_FRAC_ALT, LP_FRAC_ALT, BC_FRAC_ALT, SC_FRAC_ALT, SC_ID, starts_with("frac_alt")) %>% 
+  filter_at(.vars = vars(starts_with("frac_alt")), .vars_predicate = any_vars(. > 0.5)) %>% 
+  as_granges()
+
+# Plot top 250
+mclapply(seq_along(ind_14_18_som_var_matrix_gr_all_anno_prepped_indiv_top), function(i) {
+  
+  # All
+  png(str_c("plots_gviz/ind_14_18_var_bam_plot_indiv_top_number_", str_pad(i, width = 4, side = "left", pad = 0), "_", ind_14_18_som_var_matrix_gr_all_anno_prepped_indiv_top[i]$SC_ID, ".png"),
+      units  = "in",
+      res    = 600,
+      width  = 20 * 0.6,
+      height = 10 * 0.6)
+  # Plot
+  gviz_plot_ind_14_18_wgs_bams_at_point(ind_14_18_som_var_matrix_gr_all_anno_prepped_indiv_top[i], visualization_radius = 20)
+  # Device off
+  dev.off()
+  
+}, mc.cores = 120)
+```
+
+# Look through high- and moderate-penetrance breast cancer susceptibility genes
+```{r}
+# Get top breast cancer genes
+vector_breast_cancer_genes <- 
+  c("ATM", "BARD1", "BRCA1", "BRCA2", "CHEK2", "PALB2", "PTEN", "RAD51C", "RAD51D", "TP53")
+
+# Get gene info for them
+biomart_gene_info <- readRDS("objects/biomart_gene_info.RDS")
+
+# Filter for top breast cancer genes
+biomart_breast_cancer_genes <- 
+  biomart_gene_info %>% 
+  filter(hgnc_symbol %in% vector_breast_cancer_genes)
+
+# Filter variants by cancer association
+ind_14_18_som_var_matrix_gr_all_anno_prepped_cancer_genes <-
+  ind_14_18_som_var_matrix_gr_all_anno_prepped %>% 
+  as_granges() %>% 
+  join_overlap_intersect(biomart_breast_cancer_genes)
+
+
+# Plot random 100
+lapply(seq_along(ind_14_18_som_var_matrix_gr_all_anno_prepped_cancer_genes), function(i) {
+  
+  png(str_c("plots_gviz/ind_14_18_var_bam_plot_breast_cancer_hits_", 
+            ind_14_18_som_var_matrix_gr_all_anno_prepped_cancer_genes[i]$hgnc_symbol, 
+            "_", 
+            ind_14_18_som_var_matrix_gr_all_anno_prepped_cancer_genes[i]$LC_ID, 
+            ".png"),
+      units  = "in",
+      res    = 600,
+      width  = 20 * 0.6,
+      height = 10 * 0.6)
+  
+  # Plot
+  gviz_plot_ind_14_18_wgs_bams_at_point(ind_14_18_som_var_matrix_gr_all_anno_prepped_cancer_genes[i], visualization_radius = 20)
+  
+  # Device off
+  dev.off()
+  
+})
+```
+
+# ######### ######### ######### ######### ######### ######### ######### ######### ######### ######### ######### ######### ######### ######### ######### ######### ########
+# Read in, process and analyze Mutect2 calls
+```{r}
+# Read in data
+ind_14_18_mutect2_fsb_0.5_files <- 
+  c(LC = "/projects/epigenomics3/epigenomics3_results/users/ahauduc/arp/project/modules/somatic/output2/LC/LC.mutect2.somatic.filtered.f_score_beta_0.5.vcf.gz",
+    LP = "/projects/epigenomics3/epigenomics3_results/users/ahauduc/arp/project/modules/somatic/output2/LP/LP.mutect2.somatic.filtered.f_score_beta_0.5.vcf.gz",
+    BC = "/projects/epigenomics3/epigenomics3_results/users/ahauduc/arp/project/modules/somatic/output2/BC/BC.mutect2.somatic.filtered.f_score_beta_0.5.vcf.gz")
+
+# Read in VCFs
+ind_14_18_mutect2_gr <- 
+  lapply(ind_14_18_mutect2_fsb_0.5_files, function(current_filepath) {
+    
+    current_filepath %>% 
+      fread(skip = "#CHROM", data.table = FALSE) %>%
+      rename("seqnames" = "#CHROM", "start" = "POS") %>% 
+      mutate(end = start, .after = start) %>% 
+      rename("ANNO_EPITHELIAL" = last_col(1),
+             "ANNO_SC"         = last_col(0)) %>% 
+      filter(FILTER == "PASS")
+    
+  }) %>% 
+  setNames(names(ind_14_18_mutect2_fsb_0.5_files)) %>% 
+  bind_rows(.id = "celltype") %>% 
+  relocate(celltype, .before = ID) %>% 
+  as_granges() %>% 
+  keepSeqlevels(const_canonical_autosomes, pruning.mode = "coarse") %>% 
+  sort()
+
+# Filter out non-SNP positions
+ind_14_18_mutect2_gr_prepped <-
+  ind_14_18_mutect2_gr %>% 
+  as_tibble() %>% 
+  filter(stringi::stri_length(REF) == 1,
+         stringi::stri_length(ALT) == 1) %>% 
+  as_granges()
+
+# Reduce ranges
+ind_14_18_mutect2_gr_prepped_reduced <-
+  ind_14_18_mutect2_gr_prepped %>% 
+  reduce_ranges()
+
+# Label with dbSNP
+# Load in dbSNP
+dbsnp_all_snps <-
+  fread("/projects/epigenomics3/epigenomics3_results/users/ahauduc/arp/genome_data/dbSNP/snps/00-All_chr.snps.vcf.gz", skip = "#CHROM", data.table = FALSE) %>%
+  rename("seqnames" = "#CHROM", "start" = "POS") %>%
+  mutate(end = start, .after = start) %>%
+  as_granges() %>%
+  keepSeqlevels(const_canonical_autosomes, pruning.mode = "coarse")
+
+# Label mutect2 calls with dbsnp
+ind_14_18_mutect2_gr_prepped_labelled <- 
+  ind_14_18_mutect2_gr_prepped %>% 
+  select(-ID) %>% 
+  join_overlap_left(dbsnp_all_snps %>% select(ID)) %>% 
+  select(celltype, ID, REF, ALT, QUAL, FILTER, INFO, FORMAT, ANNO_EPITHELIAL, ANNO_SC)
+
+# Make modified visualization function
+# Gviz function
+gviz_plot_ind_14_18_wgs_bams_at_point_mutect2 <- 
+  function(visualization_center_point, visualization_radius, highlight_radius = 0) {
+    
+    # Get plotting window
+    visualization_range <- 
+      as_granges(data.frame(seqnames = visualization_center_point %>% seqnames() %>% as.character(),
+                            start    = visualization_center_point %>% start()    %>% `-`(visualization_radius),
+                            end      = visualization_center_point %>% start()    %>% `+`(visualization_radius),
+                            strand   = visualization_center_point %>% strand()   %>% as.character()))
+    
+    ############################################################################################################################################################
+    # Gviz plotTracks main command
+    plotTracks(chromosome = visualization_range %>% seqnames() %>% as.character(),
+               from =       visualization_range %>% start(),
+               to =         visualization_range %>% end(),
+               
+               ####
+               # Data track list to plot with plotTracks
+               trackList = list(
+                 
+                 # Ideogram
+                 IdeogramTrack(chromosome = visualization_range %>% seqnames() %>% as.character(),
+                               genome = gviz_genome,
+                               bands = gviz_cyto_bands),
+                 
+                 # Genome Axis
+                 GenomeAxisTrack(),
+                 
+                 ###
+                 ### Sample data tracks overlaying histone mod peaks with variant calls
+                 ### Highlight all sample datatracks as well with the correct highlight width
+                 HighlightTrack(chromosome = visualization_range %>% seqnames() %>% as.character(),
+                                start = visualization_center_point %>% start() %>% `-`(highlight_radius),
+                                end   = visualization_center_point %>% end()   %>% `+`(highlight_radius),
+                                inBackground = FALSE,
+                                col  = "black",
+                                fill = NA,
+                                trackList = list(
+                                  
+                                  ### Read alignments
+                                  # LC
+                                  AlignmentsTrack(ind_14_18_wgs_bam_files["LC"], 
+                                                  name = "LC", 
+                                                  isPaired = TRUE, 
+                                                  type = "coverage", 
+                                                  background.title = if_else("LC" %in% join_overlap_intersect(ind_14_18_mutect2_gr_prepped_labelled, visualization_center_point)$celltype, "#333333", "#aaaaaa")),
+                                  
+                                  # LP
+                                  AlignmentsTrack(ind_14_18_wgs_bam_files["LP"], 
+                                                  name = "LP", 
+                                                  isPaired = TRUE, 
+                                                  type = "coverage", 
+                                                  background.title = if_else("LP" %in% join_overlap_intersect(ind_14_18_mutect2_gr_prepped_labelled, visualization_center_point)$celltype, "#333333", "#aaaaaa")),
+                                  
+                                  # BC
+                                  AlignmentsTrack(ind_14_18_wgs_bam_files["BC"], 
+                                                  name = "BC", 
+                                                  isPaired = TRUE, 
+                                                  type = "coverage", 
+                                                  background.title = if_else("BC" %in% join_overlap_intersect(ind_14_18_mutect2_gr_prepped_labelled, visualization_center_point)$celltype, "#333333", "#aaaaaa")),
+                                  
+                                  # SC
+                                  AlignmentsTrack(ind_14_18_wgs_bam_files["SC"], 
+                                                  name = "SC", isPaired = TRUE, 
+                                                  type = "coverage", 
+                                                  background.title = "#ff0000"),
+                                  
+                                  # DNA sequence track
+                                  SequenceTrack(Hsapiens, chromosome = as.character(seqnames(visualization_range))))),
+                 # Genes
+                 knownGenes
+                 
+               ))
+  }
+
+# Plot Mutect2 hits
+mclapply(seq_along(ind_14_18_mutect2_gr_prepped_reduced), function(i) {
+  
+  # Get variant info
+  current_rsid     <- join_overlap_intersect(ind_14_18_mutect2_gr_prepped_labelled, ind_14_18_mutect2_gr_prepped_reduced[i]) %>% as_tibble() %>% pull(ID)
+  current_seqnames <- join_overlap_intersect(ind_14_18_mutect2_gr_prepped_labelled, ind_14_18_mutect2_gr_prepped_reduced[i]) %>% as_tibble() %>% pull(seqnames)
+  current_start    <- join_overlap_intersect(ind_14_18_mutect2_gr_prepped_labelled, ind_14_18_mutect2_gr_prepped_reduced[i]) %>% as_tibble() %>% pull(start)
+  
+  # Plot
+  png(str_c("plots_gviz/ind_14_18_var_bam_plot_mutect2_", current_rsid, "_", current_seqnames, "_", current_start, ".png"),
+      units  = "in",
+      res    = 600,
+      width  = 20 * 0.6,
+      height = 10 * 0.6)
+  
+  # Plot
+  gviz_plot_ind_14_18_wgs_bams_at_point_mutect2(ind_14_18_mutect2_gr_prepped_reduced[i], visualization_radius = 20)
+  
+  # Device off
+  dev.off()
+  
+}, mc.cores = 120)
+```
+
+# Mutect2 analysis part 2
+```{r}
+# Analysis of overlap
+join_overlap_intersect(ind_14_18_mutect2_gr_prepped_labelled, ind_14_18_som_var_matrix_gr_all_anno_prepped %>% as_granges())
+
+# Observation: only 5 variants overlap between HaplotypeCaller called somatic variants and Mutect2 called somatic variants
+
+# TO-DO show the plots of these
+
+```
+
+# Analyze frequency of high quality somatic variants
+```{r}
+ind_14_18_mutect2_gr_prepped_labelled_processed <- 
+  ind_14_18_mutect2_gr_prepped_labelled %>% 
+  as_tibble() %>% 
+  mutate(EPI_GT = ANNO_EPITHELIAL %>% str_split(pattern = ":") %>% map(function(x) x[1]) %>% unlist(),
+         EPI_AD = ANNO_EPITHELIAL %>% str_split(pattern = ":") %>% map(function(x) x[2]) %>% unlist(),
+         EPI_AF = ANNO_EPITHELIAL %>% str_split(pattern = ":") %>% map(function(x) x[3]) %>% unlist() %>% as.double(),
+         EPI_DP = ANNO_EPITHELIAL %>% str_split(pattern = ":") %>% map(function(x) x[4]) %>% unlist() %>% as.integer(),
+         SC_GT  = ANNO_SC         %>% str_split(pattern = ":") %>% map(function(x) x[1]) %>% unlist(),
+         SC_AD  = ANNO_SC         %>% str_split(pattern = ":") %>% map(function(x) x[2]) %>% unlist(),
+         SC_AF  = ANNO_SC         %>% str_split(pattern = ":") %>% map(function(x) x[3]) %>% unlist() %>% as.double(),
+         SC_DP  = ANNO_SC         %>% str_split(pattern = ":") %>% map(function(x) x[4]) %>% unlist() %>% as.integer()) %>% 
+  separate_wider_delim(cols = EPI_AD, delim = ",", names = c("EPI_AD_REF", "EPI_AD_ALT")) %>% 
+  separate_wider_delim(cols = SC_AD,  delim = ",", names = c("SC_AD_REF",  "SC_AD_ALT")) %>% 
+  mutate(EPI_AD_REF = EPI_AD_REF %>% as.integer(), 
+         EPI_AD_ALT = EPI_AD_ALT %>% as.integer(), 
+         SC_AD_REF  = SC_AD_REF  %>% as.integer(), 
+         SC_AD_ALT  = SC_AD_ALT  %>% as.integer()) %>% 
+  mutate(variant_zygosity = case_when(EPI_GT %in% c("1/1", "1|1") ~ "homozygous",
+                                      EPI_GT %in% c("0/1", "0|1") ~ "heterozygous"), .before = EPI_GT) %>% 
+  mutate(position_key = str_c(seqnames, start, REF, ALT, sep = "_"), .after = celltype) %>% 
+  mutate(celltype = celltype %>% factor(vector_celltypes))
+
+# TO-DO 
+# Do breakdown of the ratios
+# Fit into model
+ind_14_18_mutect2_gr_prepped_labelled_processed %>% 
+  ggplot(aes(x = EPI_AF, fill = celltype)) + 
+  geom_histogram() +  
+  theme_bw() +
+  scale_fill_manual(values = vector_celltype_colors) +
+  facet_grid(rows = vars(celltype)) +
+  theme(legend.position = "none") +
+  labs(x = "somatic variant alt allele frequency",
+       y = "count")
+ggsave("plots/ind_14_18_mutect2_epi_af_histogram.png",
+       units = "in",
+       dpi = 600,
+       height = 5,
+       width = 5)
+
+# Prep list for UpSet 
+ind_14_18_mutect2_som_var_position_list <-
+  list(LC = ind_14_18_mutect2_gr_prepped_labelled_processed %>% filter(celltype == "LC") %>% pull(position_key),
+       LP = ind_14_18_mutect2_gr_prepped_labelled_processed %>% filter(celltype == "LP") %>% pull(position_key),
+       BC = ind_14_18_mutect2_gr_prepped_labelled_processed %>% filter(celltype == "BC") %>% pull(position_key))
+
+# UpSet of calls
+png(filename = str_c("plots/ind_14_18_mutect2_upset", ".png"),
+    units     = "in",
+    res       = 600,
+    width     = 8 * 1.0,
+    height    = 5 * 1.0,
+    pointsize = 13,
+    type = "cairo")
+
+ind_14_18_mutect2_som_var_position_list %>%
+  fromList() %>%
+  upset(order.by = "freq", keep.order = TRUE)
+
+dev.off()
+
+# Create mutect2 somatic variant matrix
+ind_14_18_mutect2_som_var_matrix <-
+  tibble(index = ind_14_18_mutect2_gr_prepped_labelled_processed$position_key %>% unique()) %>% 
+  mutate(LC = index %in% ind_14_18_mutect2_som_var_position_list$LC,
+         LP = index %in% ind_14_18_mutect2_som_var_position_list$LP,
+         BC = index %in% ind_14_18_mutect2_som_var_position_list$BC)
+
+# Dendrogram of calls
+# Spearman
+# Create dendrogram with dendextend
+ind_14_18_mutect2_som_var_matrix_cluster_spearman_complete <-
+  ind_14_18_mutect2_som_var_matrix %>% 
+  select(-index) %>% 
+  cor(use = "complete.obs", method = "spearman") %>%
+  {as.dist(1 - .)} %>% 
+  hclust(method = "complete") %>%
+  as.dendrogram() %>% 
+  branches_attr_by_labels(labels = "LC", type = "any", attr = "col", vector_celltype_colors["LC"]) %>%
+  branches_attr_by_labels(labels = "LP", type = "any", attr = "col", vector_celltype_colors["LP"]) %>%
+  branches_attr_by_labels(labels = "BC", type = "any", attr = "col", vector_celltype_colors["BC"]) %>%
+  set("labels_cex", 0.9) %>%
+  set("branches_lwd", 2.0) %>%
+  rotate(order = labels(.) %>% factor(levels = c("BC", "LC", "LP")) %>% sort() %>% as.character())
+
+# Plot matrix clustering
+png(str_c("plots/ind_14_18_mutect2_som_var_matrix_cluster_spearman_complete", ".png"),
+    units  = "in",
+    res    = 600,
+    width  = 5 * 0.85,
+    height = 6 * 0.85)
+# Main function
+ind_14_18_mutect2_som_var_matrix_cluster_spearman_complete %>% plot(horiz = TRUE)
+# Device off
+dev.off()
+
+# Pearson
+# Create dendrogram with dendextend
+ind_14_18_mutect2_som_var_matrix_cluster_pearson_complete <-
+  ind_14_18_mutect2_som_var_matrix %>% 
+  select(-index) %>% 
+  cor(use = "complete.obs", method = "pearson") %>%
+  {as.dist(1 - .)} %>% 
+  hclust(method = "complete") %>%
+  as.dendrogram() %>% 
+  branches_attr_by_labels(labels = "LC", type = "any", attr = "col", vector_celltype_colors["LC"]) %>%
+  branches_attr_by_labels(labels = "LP", type = "any", attr = "col", vector_celltype_colors["LP"]) %>%
+  branches_attr_by_labels(labels = "BC", type = "any", attr = "col", vector_celltype_colors["BC"]) %>%
+  set("labels_cex", 0.9) %>%
+  set("branches_lwd", 2.0) %>%
+  rotate(order = labels(.) %>% factor(levels = c("BC", "LC", "LP")) %>% sort() %>% as.character())
+
+# Plot matrix clustering
+png(str_c("plots/ind_14_18_mutect2_som_var_matrix_cluster_pearson_complete", ".png"),
+    units  = "in",
+    res    = 600,
+    width  = 5 * 0.85,
+    height = 6 * 0.85)
+# Main function
+ind_14_18_mutect2_som_var_matrix_cluster_pearson_complete %>% plot(horiz = TRUE)
+# Device off
+dev.off()
+
+# Run with pvclust
+ind_14_18_mutect2_som_var_matrix_pvclust <- 
+  ind_14_18_mutect2_som_var_matrix %>% 
+  select(-index) %>% 
+  pvclust(method.dist = function(x) x %>% cor(use = "complete.obs", method = "spearman") %>% {as.dist(1 - .)},
+          method.hclust = "complete",
+          use.cor = "complete.obs")
+
+# Plot
+png(str_c("plots/ind_14_18_mutect2_som_var_matrix_pvclust", ".png"),
+    units  = "in",
+    res    = 600,
+    width  = 7.5,
+    height = 9.0)
+# Main function
+ind_14_18_mutect2_som_var_matrix_pvclust %>% plot()
+# Device off
+dev.off()
+
+# Add TRUE/FALSE matrix to main tibble
+ind_14_18_mutect2_gr_prepped_labelled_processed_matrix <- 
+  ind_14_18_mutect2_gr_prepped_labelled_processed %>% 
+  left_join(ind_14_18_mutect2_som_var_matrix, by = join_by(position_key == index)) %>% 
+  relocate(LC, LP, BC, .after = celltype)
+
+# View top hits
+ind_14_18_mutect2_gr_prepped_labelled_processed_matrix %>% 
+  filter(LC == TRUE & LP == TRUE & BC == TRUE) %>% 
+  pull(ID) %>% 
+  unique()
+
+ind_14_18_mutect2_gr_prepped_labelled_processed_matrix %>% 
+  filter(LC == TRUE & LP == TRUE & BC == FALSE) %>% 
+  pull(ID) %>% 
+  unique()
+
+ind_14_18_mutect2_gr_prepped_labelled_processed_matrix %>% 
+  filter(EPI_AF > 0.4) %>% 
+  pull(ID) %>% 
+  unique()
+
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

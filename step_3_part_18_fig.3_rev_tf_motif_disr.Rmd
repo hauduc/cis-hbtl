@@ -1,0 +1,917 @@
+---
+title: "cis-hBTL TF motif disruption: Pipelines N, A, C"
+output:
+  html_document:
+    self_contained: false
+knit: (function(input, ...) rmarkdown::render(input, output_dir = tempdir()))
+---
+
+# Load libraries and set constants
+```{r}
+# Load constants
+suppressWarnings(suppressMessages(suppressPackageStartupMessages(source("00_setup.R"))))
+
+# cis-hBTLs
+consensus.all.spaas.rpkm.bed <- readRDS("objects/consensus.all.spaas.rpkm.bed.RDS")
+
+# Variants
+list_variant_calls <- readRDS("objects/list_variant_calls.RDS")
+
+# Peaks
+list_peak <- readRDS("objects/list_peak.RDS")
+
+# Expression: convert ENSG -> gene symbol, filter to RPKM > 1
+rpkm_matrix <- readRDS("objects/rpkm_matrix.RDS")
+
+# strip version suffix from ENSG IDs (e.g. ENSG00000000003.16 -> ENSG00000000003)
+shared_ensg_clean <-
+  rpkm_matrix$ENSG %>%
+  str_remove("\\.[0-9]+$")
+
+# map ENSG -> gene symbol (one-to-one, take first match per ENSG)
+shared_ensg_to_symbol <-
+  AnnotationDbi::select(
+    org.Hs.eg.db,
+    keys    = shared_ensg_clean,
+    columns = "SYMBOL",
+    keytype = "ENSEMBL"
+  ) %>%
+  as_tibble() %>%
+  distinct(ENSEMBL, .keep_all = TRUE)
+
+message("ENSG -> symbol: ", nrow(shared_ensg_to_symbol),
+        " mapped of ", length(shared_ensg_clean), " input")
+
+# pivot to long format, keep only primary cell type columns, compute max RPKM per gene
+shared_breast_expressed <-
+  rpkm_matrix %>%
+  mutate(ENSG_clean = str_remove(ENSG, "\\.[0-9]+$")) %>%
+  left_join(shared_ensg_to_symbol, by = c("ENSG_clean" = "ENSEMBL")) %>%
+  filter(!is.na(SYMBOL)) %>%
+  select(-ENSG, -ENSG_clean) %>%
+  rename(gene_symbol = SYMBOL) %>%
+  # keep only primary cell type columns (drop MCF10A, hTERT-L9, hTERT-L2)
+  select(gene_symbol, matches("^Ind\\.")) %>%
+  pivot_longer(-gene_symbol, names_to = "sample", values_to = "rpkm") %>%
+  # extract cell type from column name (last 2 characters)
+  mutate(celltype = str_extract(sample, "(LC|LP|BC|SC)$")) %>%
+  filter(!is.na(celltype)) %>%
+  group_by(gene_symbol) %>%
+  summarize(max_rpkm = max(rpkm, na.rm = TRUE), .groups = "drop") %>%
+  filter(max_rpkm > 1) %>%
+  pull(gene_symbol)
+
+message("Breast-expressed genes (RPKM > 1 in any primary cell type sample): ",
+        length(shared_breast_expressed))
+```
+
+```{r}
+# ═══════════════════════════════════════════════════════════════════════════════
+# TF MOTIF DISRUPTION ANALYSIS: OVERHAULED PIPELINE
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# Three pipelines, namespaced to run in the same session:
+#
+#   Pipeline N (prefix n_): Naive cell-type-specific motif disruption
+#     - Compares focal cis-hBTLs vs. cis-hBTLs from the other 3 breast cell types
+#     - No control for baseline motif density
+#     - Conceptually the simplest framing; runs first in the file
+#     - Variables prefixed with n_; uses motifbreakR output produced in N-prerequisites
+#
+#   Pipeline A (v1, prefix a_): Cross-cell-type comparison vs. Pellacani top-5
+#     - Same compute path as N (reuses N's motifbreakR call); different Fisher framing
+#     - Supplementary figure (e.g., Fig. S42)
+#     - Confounded by baseline motif density but shows cell-type-specificity
+#     - Variables prefixed with a_
+#
+#   Pipeline C (v2, prefix c_): Matched-control, tiered (3 tiers)
+#     - PRIMARY Fig. 4f (tier 1) + supplementary tiered figure (tiers 1-3)
+#     - Controls for motif density confound by matching to non-cis-hBTL variants
+#       under the same peaks
+#     - Variables prefixed with c_
+#
+# CHANGES FROM ORIGINAL:
+#   - Pipeline N added as a naive comparison and presented first
+#   - Pipeline A's motifbreakR call lifted into a shared N+A prerequisites block
+#     (was a_results_raw; renamed to na_results_raw to reflect dual use)
+#   - Step C10 split into three independent motifbreakR calls (tiered)
+#   - Sanity-check chunk (C9.5) catches environmental deadlocks before big jobs
+#   - n_total column added to all Fisher output tables
+#   - xlsx outputs added for all three pipelines + consolidated handoff xlsx
+#
+# REQUIRED BASE OBJECTS (created above):
+#   consensus.all.spaas.rpkm.bed  - cis-hBTL GRanges
+#   list_variant_calls             - named list of per-individual variant GRanges
+#   list_peak                      - named list[[mark]][[sample_id]] of peak GRanges
+#   shared_breast_expressed        - character vector of gene symbols with RPKM > 1
+#   vector_marks, vector_celltypes, vector_celltype_colors - from 00_setup.R
+#   BSgenome.Hsapiens.UCSC.hg38, SNPlocs.Hsapiens.dbSNP155.GRCh38
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# SHARED DEFINITIONS (used by all pipelines)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+# --- Pellacani top-5 TFs per cell type (Table S6) -----------------------------
+shared_pellacani_tfs <-
+  tribble(
+    ~celltype, ~tf_symbol, ~pellacani_label,
+    "BC", "TP63",  "p63 (p53)",
+    "BC", "TP53",  "p53 (p53)",
+    "BC", "NFIB",  "NF1 (CTF)",
+    "BC", "TEAD4", "TEAD4 (TEA)",
+    "LP", "EHF",   "EHF (ETS)",
+    "LP", "ELF5",  "ELF5 (ETS)",
+    "LP", "NFIB",  "NF1-halfsite (CTF)",
+    "LP", "ETS1",  "ETS1 (ETS)",
+    "LC", "FOXA1", "FOXA1 (Forkhead)",
+    "LC", "JUN",   "Jun-AP1 (bZIP)",
+    "LC", "FOSL2", "Fosl2 (bZIP)",
+    "LC", "FOSL1", "Fra1 (bZIP)",
+    "LC", "FOXP1", "FOXP1 (Forkhead)"
+  ) %>%
+  distinct(celltype, tf_symbol, .keep_all = TRUE)
+
+# --- Pellacani Fig 7B full TF set with cell-type assignments ------------------
+shared_fig7b_tfs <-
+  tribble(
+    ~jaspar_sym, ~celltype,
+    "TP63","BC", "TP53","BC", "TEAD4","BC", "TEAD2","BC",
+    "TCF4","BC", "STAT4","BC", "EGR2","BC", "RFX1","BC",
+    "RUNX1","BC", "MAX","BC", "TCF3","BC", "FLI1","BC",
+    "MYC","BC", "RFX5","BC", "SOX10","BC", "EGR1","BC",
+    "RFX2","BC", "RFX3","BC", "NFATC1","BC", "MEF2C","BC",
+    "NR5A2","BC", "HSF1","BC", "MEF2B","BC", "TCF7L2","BC",
+    "THRA","BC", "USF1","BC", "USF2","BC", "NR3C1","BC",
+    "MEF2A","BC", "CLOCK","BC", "STAT6","BC", "SRF","BC",
+    "MEF2D","BC", "ZFX","BC", "ELK4","BC", "ZNF143","BC",
+    "NPAS2","BC",
+    "EHF","LP", "ELF5","LP", "ELF1","LP", "JDP2","LP",
+    "FOXA1","LC", "JUNB","LC", "FOXP1","LC", "BACH2","LC",
+    "JUN","LC", "ATF2","LC", "GATA3","LC", "ATF7","LC",
+    "MAFK","LC", "NFE2","LC", "STAT1","LC", "STAT5A","LC",
+    "ESR1","LC",
+    "FOSL2","LC", "FOSL2","LP", "FOSL1","LC", "FOSL1","LP",
+    "ATF3","LC", "ATF3","LP", "FOS","LC", "FOS","LP",
+    "BATF","LC", "BATF","LP",
+    "TFAP2A","LC", "TFAP2A","BC", "STAT3","LC", "STAT3","BC",
+    "TFAP2C","LC", "TFAP2C","BC",
+    "NFIB","LP", "NFIB","BC", "ETS1","LP", "ETS1","BC",
+    "GABPA","LP", "GABPA","BC", "SOX4","LP", "SOX4","BC",
+    "SOX9","LP", "SOX9","BC", "RELA","LP", "RELA","BC",
+    "NFIB","LC"
+  ) %>%
+  distinct(jaspar_sym, celltype)
+
+# --- JASPAR PWM resolution function ------------------------------------------
+shared_jaspar_releases <- c("JASPAR2024", "JASPAR2022", "JASPAR2020", "JASPAR2018", "JASPAR2016")
+
+shared_resolve_tf <- function(tf_symbol) {
+  for (release in shared_jaspar_releases) {
+    candidates <- query(MotifDb, andStrings = c(release, "Hsapiens", tf_symbol))
+    if (length(candidates) == 0) next
+    cand_meta <-
+      values(candidates) %>%
+      as_tibble(rownames = "motifdb_id") %>%
+      filter(geneSymbol == tf_symbol)
+    if (nrow(cand_meta) > 0) {
+      return(cand_meta %>% mutate(jaspar_release = release))
+    }
+  }
+  tibble(motifdb_id = character(0), jaspar_release = character(0))
+}
+
+# --- Resolve Pellacani top-5 PWMs (used by Pipelines N, A, and C tier 1) -----
+shared_tf_resolution <-
+  map(unique(shared_pellacani_tfs$tf_symbol), function(tf) {
+    shared_resolve_tf(tf) %>% mutate(tf_symbol = tf)
+  }) %>%
+  list_rbind()
+
+shared_pwm_pellacani <- MotifDb[shared_tf_resolution$motifdb_id]
+
+shared_pwm_tf_lookup <-
+  values(shared_pwm_pellacani) %>%
+  as_tibble(rownames = "motifdb_id") %>%
+  select(motifdb_id, providerName, providerId, geneSymbol) %>%
+  rename(tf_symbol = geneSymbol) %>%
+  left_join(shared_pellacani_tfs, by = "tf_symbol") %>%
+  left_join(shared_tf_resolution %>% distinct(tf_symbol, jaspar_release), by = "tf_symbol")
+
+message("Shared: ", length(shared_pwm_pellacani), " PWMs for ",
+        n_distinct(shared_pwm_tf_lookup$tf_symbol), " Pellacani top-5 TFs")
+
+# --- Fisher test helper (used by Pipelines N and A) ---------------------------
+# Returns a one-row tibble with contingency counts, odds ratio, p-value, CI,
+# and n_total (sum of the 2x2 contingency, for reviewer transparency)
+shared_run_fisher <- function(subset_tbl, focal_celltype) {
+  disrupt_col <- paste0("disrupts_", focal_celltype)
+  subset_tbl$disrupts_focal <- subset_tbl[[disrupt_col]]
+  subset_tbl$is_focal <- subset_tbl$cishbtl_celltype == focal_celltype
+  contingency <- table(
+    is_focal_cishbtl = subset_tbl$is_focal,
+    disrupts_focal_tf = subset_tbl$disrupts_focal
+  )
+  if (any(dim(contingency) < 2)) {
+    return(tibble(
+      n_focal_disrupt = 0L, n_focal_nodisrupt = 0L,
+      n_other_disrupt = 0L, n_other_nodisrupt = 0L,
+      n_total = sum(contingency),
+      odds_ratio = NA_real_, p_value = NA_real_,
+      conf_low = NA_real_, conf_high = NA_real_))
+  }
+  fisher_out <- fisher.test(contingency, alternative = "greater")
+  tibble(
+    n_focal_disrupt   = contingency["TRUE","TRUE"],
+    n_focal_nodisrupt = contingency["TRUE","FALSE"],
+    n_other_disrupt   = contingency["FALSE","TRUE"],
+    n_other_nodisrupt = contingency["FALSE","FALSE"],
+    n_total           = sum(contingency),
+    odds_ratio = fisher_out$estimate, p_value = fisher_out$p.value,
+    conf_low = fisher_out$conf.int[1], conf_high = fisher_out$conf.int[2])
+}
+```
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# PIPELINE N + A PREREQUISITES
+#   shared cis-hBTL motifbreakR call against Pellacani top-5 PWMs
+#   used by Pipeline N (naive Fisher) and Pipeline A (cross-celltype Fisher)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+```{r}
+message("\n", paste(rep("=", 70), collapse = ""))
+message("PIPELINE N + A PREREQUISITES: cis-hBTL motifbreakR call")
+message(paste(rep("=", 70), collapse = ""))
+
+# --- NA1. Build cis-hBTL GRanges --------------------------------------------
+na_cishbtl_gr <-
+  consensus.all.spaas.rpkm.bed %>%
+  filter(spaa == TRUE) %>%
+  select(rs, mark, celltype) %>%
+  unique()
+
+names(na_cishbtl_gr) <- na_cishbtl_gr$rs
+message("NA1: ", length(na_cishbtl_gr), " cis-hBTL records")
+```
+
+```{r}
+# --- NA2. dbSNP lookup for REF/ALT -------------------------------------------
+na_snps_db <- SNPlocs.Hsapiens.dbSNP155.GRCh38
+
+na_valid_rsids <-
+  na_cishbtl_gr$rs %>%
+  discard(is.na) %>%
+  keep(function(x) str_detect(x, "^rs[0-9]+$")) %>%
+  unique()
+
+message("NA2: ", length(na_valid_rsids), " valid rsIDs to query")
+
+na_rsid_chunks <- split(na_valid_rsids, ceiling(seq_along(na_valid_rsids) / 5000))
+
+na_input_list <-
+  imap(na_rsid_chunks, function(rsids, chunk_i) {
+    message("  chunk ", chunk_i, "/", length(na_rsid_chunks))
+    tryCatch(
+      snps.from.rsid(rsid = rsids, dbSNP = na_snps_db,
+                     search.genome = BSgenome.Hsapiens.UCSC.hg38),
+      error = function(e) { message("  chunk ", chunk_i, " failed"); NULL }
+    )
+  }) %>%
+  compact()
+
+na_input_gr <- do.call(c, unname(na_input_list))
+
+# filter NA/indel/multi-nucleotide
+na_keep <-
+  !is.na(mcols(na_input_gr)$REF) &
+  !is.na(mcols(na_input_gr)$ALT) &
+  nchar(mcols(na_input_gr)$REF) == 1 &
+  nchar(mcols(na_input_gr)$ALT) == 1
+
+na_input_gr <- na_input_gr[na_keep]
+attributes(na_input_gr)$genome.package <- "BSgenome.Hsapiens.UCSC.hg38"
+metadata(na_input_gr)$genome.package   <- "BSgenome.Hsapiens.UCSC.hg38"
+
+message("NA2: ", length(na_input_gr), " SNVs after filtering")
+saveRDS(na_input_gr, "objects/motifbreakr_input_gr_pipelineNA.RDS")
+```
+
+```{r}
+# --- NA3. Coordinate-based ID bridge -----------------------------------------
+# CRITICAL: snps.from.rsid() converts rs IDs to coord format in BOTH
+# names() and SNP_id. Original dbSNP rs IDs are NOT preserved anywhere.
+# We bridge via genomic coordinates (seqnames, start).
+na_input_tbl <-
+  as_tibble(na_input_gr) %>%
+  mutate(coord_id = SNP_id, seqnames = as.character(seqnames), pos = start) %>%
+  distinct(seqnames, pos, .keep_all = TRUE)
+
+na_meta_lookup <-
+  as_tibble(na_cishbtl_gr) %>%
+  mutate(seqnames = as.character(seqnames), pos = start) %>%
+  select(seqnames, pos, rs, mark, celltype) %>%
+  unique()
+
+na_per_context <-
+  na_meta_lookup %>%
+  inner_join(na_input_tbl %>% select(seqnames, pos, coord_id), by = c("seqnames", "pos"))
+
+message("NA3: ", nrow(na_per_context), " context records matched")
+stopifnot(nrow(na_per_context) > 200000)
+```
+
+```{r}
+# --- NA4. Run motifbreakR (shared between Pipelines N and A) -----------------
+# Small PWM list (~13 PWMs Pellacani top-5), parallelism still helps given ~200k variants
+na_results_raw <-
+  motifbreakR(
+    snpList = na_input_gr, pwmList = shared_pwm_pellacani,
+    threshold = 1e-4, method = "ic",
+    BPPARAM = MulticoreParam(workers = 16, progressbar = TRUE),
+    verbose = TRUE
+  )
+
+saveRDS(na_results_raw, "objects/results_motifbreakr_pipelineNA.RDS")
+
+na_results_tbl <-
+  na_results_raw %>%
+  as_tibble() %>%
+  filter(effect %in% c("strong", "weak")) %>%
+  left_join(
+    shared_pwm_tf_lookup %>% select(providerName, tf_symbol, tf_celltype = celltype),
+    by = "providerName"
+  ) %>%
+  select(SNP_id, providerName, tf_symbol, tf_celltype, effect, alleleDiff, scoreRef, scoreAlt)
+
+message("NA4: ", nrow(na_results_tbl), " disruption events (shared by N and A)")
+```
+
+```{r}
+# --- NA5. Per-variant disruption flag (shared by N and A) --------------------
+na_disruption_per_var <-
+  na_results_tbl %>%
+  rename(coord_id = SNP_id) %>%
+  group_by(coord_id, tf_celltype) %>%
+  summarize(disrupts = n() > 0, .groups = "drop") %>%
+  pivot_wider(names_from = tf_celltype, values_from = disrupts,
+              values_fill = FALSE, names_prefix = "disrupts_")
+
+na_variant_full <-
+  na_per_context %>%
+  rename(cishbtl_celltype = celltype) %>%
+  left_join(na_disruption_per_var, by = "coord_id") %>%
+  mutate(
+    disrupts_BC = coalesce(disrupts_BC, FALSE),
+    disrupts_LP = coalesce(disrupts_LP, FALSE),
+    disrupts_LC = coalesce(disrupts_LC, FALSE)
+  )
+
+message("NA5: ", nrow(na_variant_full), " variant-context records with disruption flags")
+```
+
+# # # ######### # # ######### # # ######### # # ######### # # ######### # # ########
+# # # ######### # # ######### # # ######### # # ######### # # ######### # # ########
+# # # ######### # # ######### # # ######### # # ######### # # ######### # # ########
+# # # ######### # # ######### # # ######### # # ######### # # ######### # # ########
+# # # ######### # # ######### # # ######### # # ######### # # ######### # # ########
+# # # ######### # # ######### # # ######### # # ######### # # ######### # # ########
+# # # ######### # # ######### # # ######### # # ######### # # ######### # # ########
+# # # ######### # # ######### # # ######### # # ######### # # ######### # # ########
+# # # ######### # # ######### # # ######### # # ######### # # ######### # # ########
+
+```{r}
+# ═══════════════════════════════════════════════════════════════════════════════
+# PIPELINE A: cis-hBTL TF MOTIF DISRUPTION (clean overhaul, no patchwork)
+#
+# - GLM-robust OR is primary inferential metric
+# - Per-mark pooled plots: gray50 fill + black outline, dotted hline at y=1
+# - Per-celltype plots: vector_celltype_colors_light fill, dotted hline at y=1
+# - Class contrasts: active vs H3K27me3 (conservative), active vs H3K9me3 (dramatic)
+# - Separate main (4 marks) and sub (2 marks) plot files for both per-celltype
+#   and per-mark pooled analyses
+#
+# Requires in environment from prerequisites block:
+#   na_variant_full, na_results_tbl, na_per_context
+#   shared_pwm_pellacani, shared_pwm_tf_lookup, shared_run_fisher
+#   vector_marks, vector_celltype_colors_light
+# ═══════════════════════════════════════════════════════════════════════════════
+
+# Constants ------------------------------------------------------------------
+main_marks <- c("H3K27ac", "H3K4me1", "H3K4me3", "H3K27me3")
+sub_marks  <- c("H3K36me3", "H3K9me3")
+all_marks  <- c(main_marks, sub_marks)
+active_marks <- c("H3K27ac", "H3K4me1", "H3K4me3")
+
+mark_class_lookup <- tribble(
+  ~mark,         ~mark_class,
+  "H3K27ac",     "active",
+  "H3K4me1",     "active",
+  "H3K4me3",     "active",
+  "H3K36me3",    "gene-body",
+  "H3K27me3",    "repressive",
+  "H3K9me3",     "repressive"
+)
+
+# Helpers --------------------------------------------------------------------
+# Wald two-sided CI from a 2x2 (per-celltype plot CIs; Fisher one-sided returns
+# conf_high = Inf which clips badly on a bounded y-axis).
+wald_two_sided_ci <- function(a, b, c, d) {
+  if (any(c(a, b, c, d) == 0)) {
+    return(tibble(log_or_wald = NA_real_, se_log_or_wald = NA_real_,
+                  ci_low_wald = NA_real_, ci_high_wald = NA_real_))
+  }
+  log_or <- log((a * d) / (b * c))
+  se     <- sqrt(1/a + 1/b + 1/c + 1/d)
+  tibble(log_or_wald = log_or, se_log_or_wald = se,
+         ci_low_wald  = exp(log_or - 1.96 * se),
+         ci_high_wald = exp(log_or + 1.96 * se))
+}
+
+# Per-mark pooled descriptive Fisher (point estimate + one-sided p)
+a_run_per_mark_fisher <- function(long_tbl, focal_mark) {
+  stratum <- long_tbl %>% filter(mark == focal_mark)
+  if (nrow(stratum) == 0) {
+    return(tibble(mark = focal_mark,
+                  n_match_disrupt = 0L, n_match_nodisrupt = 0L,
+                  n_mismatch_disrupt = 0L, n_mismatch_nodisrupt = 0L,
+                  n_total = 0L,
+                  odds_ratio = NA_real_, p_value_fisher = NA_real_))
+  }
+  contingency <- table(is_match = stratum$is_match, disrupts = stratum$disrupts)
+  full_cont <- matrix(0L, nrow = 2, ncol = 2,
+                      dimnames = list(c("FALSE", "TRUE"), c("FALSE", "TRUE")))
+  for (i in rownames(contingency)) for (j in colnames(contingency)) {
+    full_cont[i, j] <- contingency[i, j]
+  }
+  a <- full_cont["TRUE",  "TRUE"]
+  b <- full_cont["TRUE",  "FALSE"]
+  c <- full_cont["FALSE", "TRUE"]
+  d <- full_cont["FALSE", "FALSE"]
+  fisher_out <- fisher.test(matrix(c(a, b, c, d), nrow = 2, byrow = TRUE),
+                            alternative = "greater")
+  tibble(
+    mark = focal_mark,
+    n_match_disrupt = a, n_match_nodisrupt = b,
+    n_mismatch_disrupt = c, n_mismatch_nodisrupt = d,
+    n_total = a + b + c + d,
+    odds_ratio = unname(fisher_out$estimate),
+    p_value_fisher = fisher_out$p.value
+  )
+}
+
+# Per-mark GLM with cluster-robust SE (primary inference)
+a_run_per_mark_glm_robust <- function(long_tbl, focal_mark) {
+  stratum <- long_tbl %>% filter(mark == focal_mark)
+  if (nrow(stratum) == 0 ||
+      n_distinct(stratum$is_match) < 2 ||
+      n_distinct(stratum$disrupts) < 2) {
+    return(tibble(mark = focal_mark,
+                  log_or_glm = NA_real_, se_log_or_robust = NA_real_,
+                  or_glm = NA_real_, ci_low_glm = NA_real_, ci_high_glm = NA_real_,
+                  z_robust = NA_real_,
+                  p_robust_two_sided = NA_real_, p_robust_one_sided = NA_real_))
+  }
+  fit <- glm(disrupts ~ is_match, data = stratum, family = binomial)
+  vcov_cl <- sandwich::vcovCL(fit, cluster = stratum$coord_id, type = "HC0")
+  ct <- lmtest::coeftest(fit, vcov. = vcov_cl)
+  row <- ct["is_matchTRUE", ]
+  log_or <- unname(row["Estimate"])
+  se     <- unname(row["Std. Error"])
+  z      <- unname(row["z value"])
+  p_two  <- unname(row["Pr(>|z|)"])
+  p_one  <- if (z > 0) p_two / 2 else 1 - p_two / 2
+  tibble(
+    mark = focal_mark,
+    log_or_glm = log_or, se_log_or_robust = se,
+    or_glm = exp(log_or),
+    ci_low_glm  = exp(log_or - 1.96 * se),
+    ci_high_glm = exp(log_or + 1.96 * se),
+    z_robust = z,
+    p_robust_two_sided = p_two, p_robust_one_sided = p_one
+  )
+}
+
+# Pairwise z-test between two marks' log ORs (cluster-robust SE)
+a_pairwise_z_glm <- function(per_mark_glm_tbl) {
+  marks_present <- per_mark_glm_tbl$mark
+  expand_grid(mark_a = marks_present, mark_b = marks_present) %>%
+    filter(mark_a < mark_b) %>%
+    left_join(per_mark_glm_tbl %>%
+              select(mark, log_or_a = log_or_glm, se_a = se_log_or_robust),
+              by = c("mark_a" = "mark")) %>%
+    left_join(per_mark_glm_tbl %>%
+              select(mark, log_or_b = log_or_glm, se_b = se_log_or_robust),
+              by = c("mark_b" = "mark")) %>%
+    mutate(delta_log_or = log_or_a - log_or_b,
+           se_delta = sqrt(se_a^2 + se_b^2),
+           z = delta_log_or / se_delta,
+           p_two_sided = 2 * pnorm(abs(z), lower.tail = FALSE)) %>%
+    mutate(p_adj_bh = p.adjust(p_two_sided, method = "BH"))
+}
+
+# Generic class contrast (cluster-robust interaction GLM)
+a_class_contrast_robust <- function(long_tbl, class_a_marks, class_b_marks,
+                                    class_a_name = "active",
+                                    class_b_name = "repressive") {
+  classed <- long_tbl %>%
+    filter(mark %in% c(class_a_marks, class_b_marks)) %>%
+    mutate(
+      mark_class = case_when(
+        mark %in% class_a_marks ~ class_a_name,
+        mark %in% class_b_marks ~ class_b_name
+      ),
+      mark_class = factor(mark_class, levels = c(class_a_name, class_b_name))
+    )
+  if (nrow(classed) == 0 ||
+      !all(c(class_a_name, class_b_name) %in% as.character(classed$mark_class))) {
+    return(list(class_summary = tibble(),
+                contrast = tibble(class_a = class_a_name, class_b = class_b_name,
+                                  delta_log_or = NA_real_, se_delta = NA_real_,
+                                  z = NA_real_, p_two_sided = NA_real_,
+                                  p_one_sided_active_higher = NA_real_)))
+  }
+  fit <- glm(disrupts ~ is_match * mark_class, data = classed, family = binomial)
+  vcov_cl <- sandwich::vcovCL(fit, cluster = classed$coord_id, type = "HC0")
+  ct <- lmtest::coeftest(fit, vcov. = vcov_cl)
+  inter_term <- paste0("is_matchTRUE:mark_class", class_b_name)
+  log_or_a <- unname(ct["is_matchTRUE", "Estimate"])
+  var_a    <- vcov_cl["is_matchTRUE", "is_matchTRUE"]
+  delta    <- unname(ct[inter_term, "Estimate"])
+  var_d    <- vcov_cl[inter_term, inter_term]
+  cov_ad   <- vcov_cl["is_matchTRUE", inter_term]
+  se_d     <- sqrt(var_d)
+  z        <- delta / se_d
+  p_two    <- 2 * pnorm(abs(z), lower.tail = FALSE)
+  p_one_a_higher <- if (delta < 0) p_two / 2 else 1 - p_two / 2
+  log_or_b <- log_or_a + delta
+  se_a     <- sqrt(var_a)
+  se_b     <- sqrt(var_a + var_d + 2 * cov_ad)
+  class_summary <- tibble(
+    mark_class    = c(class_a_name, class_b_name),
+    n_marks       = c(length(class_a_marks), length(class_b_marks)),
+    pooled_log_or = c(log_or_a, log_or_b),
+    pooled_se     = c(se_a, se_b),
+    pooled_or     = exp(c(log_or_a, log_or_b)),
+    ci_low        = exp(c(log_or_a, log_or_b) - 1.96 * c(se_a, se_b)),
+    ci_high       = exp(c(log_or_a, log_or_b) + 1.96 * c(se_a, se_b))
+  )
+  contrast <- tibble(
+    class_a = class_a_name, class_b = class_b_name,
+    n_marks_a = length(class_a_marks), n_marks_b = length(class_b_marks),
+    marks_a = paste(class_a_marks, collapse = "/"),
+    marks_b = paste(class_b_marks, collapse = "/"),
+    delta_log_or = delta, se_delta = se_d, z = z,
+    p_two_sided = p_two,
+    p_one_sided_active_higher = p_one_a_higher
+  )
+  list(class_summary = class_summary, contrast = contrast)
+}
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# PIPELINE A
+# ═══════════════════════════════════════════════════════════════════════════════
+
+message("\n", paste(rep("=", 70), collapse = ""))
+message("PIPELINE A")
+message(paste(rep("=", 70), collapse = ""))
+
+a_variant_full <- na_variant_full
+a_results_tbl  <- na_results_tbl
+a_per_context  <- na_per_context
+
+# A1: Per-celltype Fisher (Wald two-sided CI for plot use) -------------------
+a_fisher_percelltype <-
+  expand_grid(mark = vector_marks, celltype = c("LC", "LP", "BC")) %>%
+  pmap(function(mark, celltype) {
+    subset_tbl <- a_variant_full %>% filter(mark == !!mark)
+    shared_run_fisher(subset_tbl, celltype) %>%
+      mutate(mark = mark, celltype = celltype, .before = 1)
+  }) %>%
+  list_rbind() %>%
+  rowwise() %>%
+  mutate(wald = list(wald_two_sided_ci(n_focal_disrupt, n_focal_nodisrupt,
+                                       n_other_disrupt, n_other_nodisrupt))) %>%
+  unnest_wider(wald) %>%
+  ungroup() %>%
+  mutate(
+    p_adj = p.adjust(p_value, method = "BH"),
+    significance = case_when(
+      p_adj < 0.001 ~ "***", p_adj < 0.01 ~ "**",
+      p_adj < 0.05 ~ "*", TRUE ~ "ns"
+    )
+  )
+
+message("A1: per-celltype Fisher results:")
+print(a_fisher_percelltype)
+
+# A2: Per-mark long form pivot ----------------------------------------------
+a_per_mark_long <-
+  a_variant_full %>%
+  select(coord_id, mark, cishbtl_celltype,
+         disrupts_LC, disrupts_LP, disrupts_BC) %>%
+  pivot_longer(cols = starts_with("disrupts_"),
+               names_to     = "focal_tf_celltype",
+               names_prefix = "disrupts_",
+               values_to    = "disrupts") %>%
+  mutate(is_match = cishbtl_celltype == focal_tf_celltype)
+
+# A3: Per-mark pooled descriptive Fisher ------------------------------------
+a_per_mark_fisher <-
+  vector_marks %>%
+  map(function(m) a_run_per_mark_fisher(a_per_mark_long, m)) %>%
+  list_rbind() %>%
+  left_join(mark_class_lookup, by = "mark") %>%
+  mutate(
+    p_adj_fisher = p.adjust(p_value_fisher, method = "BH"),
+    significance_fisher = case_when(
+      p_adj_fisher < 0.001 ~ "***", p_adj_fisher < 0.01 ~ "**",
+      p_adj_fisher < 0.05 ~ "*", TRUE ~ "ns"
+    )
+  )
+
+# A4: Per-mark GLM-robust inference (primary) -------------------------------
+a_per_mark_glm <-
+  vector_marks %>%
+  map(function(m) a_run_per_mark_glm_robust(a_per_mark_long, m)) %>%
+  list_rbind() %>%
+  left_join(mark_class_lookup, by = "mark") %>%
+  mutate(
+    p_adj_robust = p.adjust(p_robust_two_sided, method = "BH"),
+    significance_robust = case_when(
+      p_adj_robust < 0.001 ~ "***", p_adj_robust < 0.01 ~ "**",
+      p_adj_robust < 0.05 ~ "*", TRUE ~ "ns"
+    )
+  )
+
+# A5: Combine Fisher OR + GLM-robust CI/p -----------------------------------
+a_per_mark_combined <-
+  a_per_mark_fisher %>%
+  select(mark, mark_class, n_total, odds_ratio,
+         p_value_fisher, p_adj_fisher, significance_fisher,
+         n_match_disrupt, n_match_nodisrupt,
+         n_mismatch_disrupt, n_mismatch_nodisrupt) %>%
+  left_join(
+    a_per_mark_glm %>%
+      select(mark, or_glm, ci_low_glm, ci_high_glm,
+             se_log_or_robust, z_robust,
+             p_robust_two_sided, p_adj_robust, significance_robust),
+    by = "mark"
+  )
+
+message("A5: per-mark combined results:")
+print(a_per_mark_combined)
+
+# A6: Pairwise z-tests between marks ----------------------------------------
+a_pairwise_z <- a_pairwise_z_glm(a_per_mark_glm)
+message("A6: pairwise z-tests between marks:")
+print(a_pairwise_z, n = Inf)
+
+# A7: Active vs H3K27me3 contrast (conservative) ----------------------------
+a_class_contrast_K27me3 <- a_class_contrast_robust(
+  a_per_mark_long,
+  class_a_marks = active_marks,
+  class_b_marks = "H3K27me3",
+  class_a_name  = "active",
+  class_b_name  = "H3K27me3"
+)
+message("A7: active vs H3K27me3 contrast (conservative):")
+print(a_class_contrast_K27me3$class_summary)
+print(a_class_contrast_K27me3$contrast)
+
+# A8: Active vs H3K9me3 contrast (dramatic) ---------------------------------
+a_class_contrast_K9me3 <- a_class_contrast_robust(
+  a_per_mark_long,
+  class_a_marks = active_marks,
+  class_b_marks = "H3K9me3",
+  class_a_name  = "active",
+  class_b_name  = "H3K9me3"
+)
+message("A8: active vs H3K9me3 contrast (dramatic):")
+print(a_class_contrast_K9me3$class_summary)
+print(a_class_contrast_K9me3$contrast)
+
+# A9: Per-celltype plot, MAIN (4 marks, celltype-colored light, black outline)
+a_plot_percelltype_main <-
+  a_fisher_percelltype %>%
+  filter(mark %in% main_marks) %>%
+  mutate(mark = factor(mark, levels = main_marks)) %>%
+  ggplot(aes(x = celltype, y = odds_ratio, fill = celltype)) +
+  geom_col(width = 0.7, color = "black", linewidth = 0.4) +    # <-- outline added
+  geom_errorbar(aes(ymin = pmax(ci_low_wald, 0),
+                    ymax = pmin(ci_high_wald, 2)),
+                width = 0.2) +
+  geom_hline(yintercept = 1, linetype = "dotted",
+             color = "black", linewidth = 0.7) +
+  geom_text(aes(label = significance,
+                y = pmin(ci_high_wald, 1.9) + 0.05),
+            size = 4) +
+  facet_wrap(~ mark, ncol = 4) +
+  scale_fill_manual(values = vector_celltype_colors_light, guide = "none") +
+  coord_cartesian(ylim = c(0, 2)) +
+  theme_bw() +
+  theme(panel.grid.major = element_blank(),
+        panel.grid.minor = element_blank()) +
+  labs(x = "Cell type",
+       y = "Odds ratio (focal vs. other-3 cis-hBTLs)",
+       title = "Per-celltype motif disruption — active marks and H3K27me3")
+
+ggsave("plots/pipelineA_percelltype_main.png",
+       a_plot_percelltype_main, width = 12, height = 5, dpi = 600)
+
+# A10: Per-celltype plot, SUB (2 marks, celltype-colored light, black outline)
+a_plot_percelltype_sub <-
+  a_fisher_percelltype %>%
+  filter(mark %in% sub_marks) %>%
+  mutate(mark = factor(mark, levels = sub_marks)) %>%
+  ggplot(aes(x = celltype, y = odds_ratio, fill = celltype)) +
+  geom_col(width = 0.7, color = "black", linewidth = 0.4) +    # <-- outline added
+  geom_errorbar(aes(ymin = pmax(ci_low_wald, 0),
+                    ymax = pmin(ci_high_wald, 2)),
+                width = 0.2) +
+  geom_hline(yintercept = 1, linetype = "dotted",
+             color = "black", linewidth = 0.7) +
+  geom_text(aes(label = significance,
+                y = pmin(ci_high_wald, 1.9) + 0.05),
+            size = 4) +
+  facet_wrap(~ mark, ncol = 2) +
+  scale_fill_manual(values = vector_celltype_colors_light, guide = "none") +
+  coord_cartesian(ylim = c(0, 2)) +
+  theme_bw() +
+  theme(panel.grid.major = element_blank(),
+        panel.grid.minor = element_blank()) +
+  labs(x = "Cell type",
+       y = "Odds ratio (focal vs. other-3 cis-hBTLs)",
+       title = "Per-celltype motif disruption — non-active reference marks")
+
+ggsave("plots/pipelineA_percelltype_sub.png",
+       a_plot_percelltype_sub, width = 7, height = 5, dpi = 600)
+
+# A11: Per-mark pooled plot, MAIN (4 marks, gray50/black) -------------------
+a_plot_permark_main <-
+  a_per_mark_combined %>%
+  filter(mark %in% main_marks) %>%
+  mutate(mark = factor(mark, levels = main_marks)) %>%
+  ggplot(aes(x = mark, y = or_glm)) +
+  geom_col(width = 0.7, fill = "gray50", color = "black", linewidth = 0.4) +
+  geom_errorbar(aes(ymin = pmax(ci_low_glm, 0),
+                    ymax = pmin(ci_high_glm, 2)),
+                width = 0.2, color = "black") +
+  geom_hline(yintercept = 1, linetype = "dotted",
+             color = "black", linewidth = 0.7) +
+  geom_text(aes(label = significance_robust,
+                y = pmin(ci_high_glm, 1.9) + 0.05),
+            size = 4) +
+  coord_cartesian(ylim = c(0, 2)) +
+  theme_bw() +
+  theme(panel.grid.major = element_blank(),
+        panel.grid.minor = element_blank(),
+        axis.text.x = element_text(angle = 35, hjust = 1)) +
+  labs(x = NULL,
+       y = "odds ratio (own- vs. other-cell-type TF disruption)",
+       # title = "Per-mark pooled motif disruption — active marks and H3K27me3",
+       # subtitle = "GLM with cluster-robust SE; BH-adj. p shown"
+       )
+
+ggsave("plots/pipelineA_permark_main.png",
+       a_plot_permark_main, 
+       width  = 3, 
+       height = 5, 
+       dpi    = 600)
+
+# A12: Per-mark pooled plot, SUB (2 marks, gray50/black) --------------------
+a_plot_permark_sub <-
+  a_per_mark_combined %>%
+  filter(mark %in% sub_marks) %>%
+  mutate(mark = factor(mark, levels = sub_marks)) %>%
+  ggplot(aes(x = mark, y = or_glm)) +
+  geom_col(width = 0.7, fill = "gray50", color = "black", linewidth = 0.4) +
+  geom_errorbar(aes(ymin = pmax(ci_low_glm, 0),
+                    ymax = pmin(ci_high_glm, 2)),
+                width = 0.2, color = "black") +
+  geom_hline(yintercept = 1, linetype = "dotted",
+             color = "black", linewidth = 0.7) +
+  geom_text(aes(label = significance_robust,
+                y = pmin(ci_high_glm, 1.9) + 0.05),
+            size = 4) +
+  coord_cartesian(ylim = c(0, 2)) +
+  scale_x_discrete(limits = sub_marks) +
+  theme_bw() +
+  theme(panel.grid.major = element_blank(),
+        panel.grid.minor = element_blank(),
+        axis.text.x = element_text(angle = 35, hjust = 1)) +
+  labs(x = NULL,
+       y = "Odds ratio (own- vs. other-cell-type TF disruption)",
+       # title = "Per-mark pooled motif disruption — non-active reference marks",
+       # subtitle = "GLM with cluster-robust SE; BH-adj. p shown"
+       )
+
+ggsave("plots/pipelineA_permark_sub.png",
+       a_plot_permark_sub, 
+       width = 2, 
+       height = 5, 
+       dpi = 600)
+
+# A13: Class contrasts side-by-side (active vs K27me3 | active vs K9me3) ----
+class_contrasts_combined <-
+  bind_rows(
+    a_class_contrast_K27me3$class_summary %>%
+      mutate(contrast_label = "active vs H3K27me3"),
+    a_class_contrast_K9me3$class_summary %>%
+      mutate(contrast_label = "active vs H3K9me3")
+  ) %>%
+  mutate(mark_class = factor(mark_class,
+                             levels = c("active", "H3K27me3", "H3K9me3")))
+
+class_contrast_annotation <-
+  tibble(
+    contrast_label = c("active vs H3K27me3", "active vs H3K9me3"),
+    z_value = c(a_class_contrast_K27me3$contrast$z,
+                a_class_contrast_K9me3$contrast$z),
+    p_two   = c(a_class_contrast_K27me3$contrast$p_two_sided,
+                a_class_contrast_K9me3$contrast$p_two_sided),
+    p_one   = c(a_class_contrast_K27me3$contrast$p_one_sided_active_higher,
+                a_class_contrast_K9me3$contrast$p_one_sided_active_higher)
+  ) %>%
+  mutate(label = sprintf("z = %.2f\np (two) = %.2e\np (one) = %.2e",
+                         z_value, p_two, p_one))
+
+a_plot_classcontrasts <-
+  class_contrasts_combined %>%
+  ggplot(aes(x = mark_class, y = pooled_or)) +
+  geom_col(width = 0.5, fill = "gray50", color = "black", linewidth = 0.4) +
+  geom_errorbar(aes(ymin = ci_low, ymax = ci_high), width = 0.15, color = "black") +
+  geom_hline(yintercept = 1, linetype = "dotted",
+             color = "black", linewidth = 0.7) +
+  geom_text(data = class_contrast_annotation,
+            aes(x = 1.5, y = 1.4, label = label),
+            inherit.aes = FALSE, size = 3, hjust = 0.5, vjust = 1) +
+  facet_wrap(~ contrast_label, scales = "free_x") +
+  coord_cartesian(ylim = c(0, 1.5)) +
+  theme_bw() +
+  theme(panel.grid.major = element_blank(),
+        panel.grid.minor = element_blank()) +
+  labs(x = "mark class",
+       y = "Pooled odds ratio (GLM-robust)",
+       title = "Active marks vs repressive outgroups",
+       subtitle = "Cluster-robust interaction GLM; cis-hBTL coord_id as cluster")
+
+ggsave("plots/pipelineA_class_contrasts.png",
+       a_plot_classcontrasts, 
+       width  = 3.5, 
+       height = 5, 
+       dpi    = 600)
+
+# A14: xlsx export ----------------------------------------------------------
+write_xlsx(
+  list(
+    per_celltype_fisher       = a_fisher_percelltype,
+    per_mark_combined         = a_per_mark_combined,
+    per_mark_fisher_only      = a_per_mark_fisher,
+    per_mark_glm_robust_only  = a_per_mark_glm,
+    pairwise_z_marks          = a_pairwise_z,
+    class_contrast_K27me3     = a_class_contrast_K27me3$contrast,
+    class_summary_K27me3      = a_class_contrast_K27me3$class_summary,
+    class_contrast_K9me3      = a_class_contrast_K9me3$contrast,
+    class_summary_K9me3       = a_class_contrast_K9me3$class_summary,
+    variant_disruption        = a_variant_full %>%
+      select(seqnames, pos, rs, mark, cishbtl_celltype, coord_id,
+             disrupts_BC, disrupts_LP, disrupts_LC),
+    metadata = tibble(
+      parameter = c("pipeline", "pwm_set", "n_pwms",
+                    "motifbreakr_threshold", "motifbreakr_method",
+                    "per_celltype_test", "per_mark_pooled_test",
+                    "robust_variance", "cluster_variable",
+                    "pairwise_marks_test",
+                    "class_contrast_test_1", "class_contrast_test_2",
+                    "main_panel_marks", "sub_panel_marks",
+                    "padj_method",
+                    "n_variants_tested", "n_total_disruption_events",
+                    "session_date"),
+      value = c("Pipeline A (cross-celltype motif disruption)",
+                "Pellacani top-5 (shared_pwm_pellacani)",
+                as.character(length(shared_pwm_pellacani)),
+                "1e-4", "ic",
+                "Fisher's exact, one-sided 'greater'; Wald two-sided CI on plot",
+                "Logistic GLM with cluster-robust SE",
+                "sandwich::vcovCL(type = 'HC0')", "coord_id (variant)",
+                "pairwise z on log ORs with cluster-robust SE, BH-adjusted",
+                "active vs H3K27me3 (interaction GLM, cluster-robust SE)",
+                "active vs H3K9me3 (interaction GLM, cluster-robust SE)",
+                paste(main_marks, collapse = "/"),
+                paste(sub_marks, collapse = "/"),
+                "BH",
+                as.character(n_distinct(a_variant_full$coord_id)),
+                as.character(nrow(a_results_tbl)),
+                format(Sys.Date(), "%Y-%m-%d"))
+    )
+  ),
+  path = "output/pipelineA_results.xlsx"
+)
+message("\nA14: wrote output/pipelineA_results.xlsx")
+message("\nPIPELINE A COMPLETE\n")
+
+```
+
+

@@ -1,0 +1,202 @@
+---
+title: "R Notebook"
+output:
+  html_document:
+    self_contained: false
+knit: (function(input, ...) rmarkdown::render(input, output_dir = tempdir()))
+---
+
+# Load libraries and set constants
+```{r}
+# Load constants
+suppressWarnings(suppressMessages(suppressPackageStartupMessages(source("00_setup.R"))))
+
+```
+
+# Read in T cell specific data
+```{r}
+# Segments
+segments_tcells <- readRDS("objects/segments_tcells.RDS")
+
+segments_tcells %>% 
+  names() %>% 
+  as_tibble() %>% 
+  separate_wider_delim(cols = value, delim = "__", names = c("IHECRE", "T cell type")) %>%
+  write_xlsx("output/t_cell_meta.xlsx")
+
+# States
+state_col <- "state" 
+all_states <- epiatlas_state_levels_ordered
+
+```
+
+# Run
+```{r}
+# get_state_ranges
+get_state_ranges <-
+  function(gr, state_label, state_col) {
+    vals <- mcols(gr)[[state_col]]
+
+    if (is.null(vals)) {
+      return(gr[0])
+    }
+
+    keep <- as.character(vals) == state_label
+    gr_keep <- gr[keep]
+
+    reduce_ranges(gr_keep)
+  }
+
+# state_ranges_by_cell
+state_ranges_by_cell <-
+  imap(segments_tcells, function(gr, cell_id) {
+    map(all_states, function(state_label) {
+      get_state_ranges(gr, state_label = state_label, state_col = state_col)
+    }) %>%
+      set_names(all_states)
+  })
+
+# cell_manifest2_tcells
+cell_manifest2_tcells <-
+  tibble(cell_id = names(segments_tcells)) %>%
+  separate(cell_id, into = c("individual", "cell_type"), sep = "__", remove = FALSE)
+
+# Make pairs
+make_pairs <-
+  function(individual_vec) {
+    crossing(individual_a = individual_vec, 
+             individual_b = individual_vec) %>%
+      filter(individual_a < individual_b)
+  }
+
+# 1 vs 3 cell comparisons (EpiAtlas mnemonics only; GRanges-safe filtering)
+# This adds a second facet row with "Cell type vs other 3" comparisons pooled across the other cell types.
+# This computes a bp-weighted Jaccard per EpiAtlas state mnemonic for every within-cell-type individual pair.
+jaccard_bp <-
+  function(gr_a, gr_b, empty_union_value = NA_real_) {
+    union_bp <- sum(width(union_ranges(gr_a, gr_b) %>% reduce_ranges()))
+    if (union_bp == 0) {
+      return(empty_union_value)
+    }
+    inter_bp <- sum(width(intersect_ranges(gr_a, gr_b) %>% reduce_ranges()))
+    inter_bp / union_bp
+  }
+
+# WITHIN ---------------------------------------------------------------------------------------------------
+pair_tbl_within_tcells <-
+  cell_manifest2_tcells %>%
+  group_by(cell_type) %>%
+  summarize(individuals = list(sort(unique(individual))), .groups = "drop") %>%
+  mutate(pairs = map(individuals, function(ind_vec) make_pairs(ind_vec))) %>%
+  select(cell_type, pairs) %>%
+  unnest(pairs) %>%
+  mutate(cell_id_a = paste(individual_a, cell_type, sep = "__"),
+         cell_id_b = paste(individual_b, cell_type, sep = "__"))
+
+jaccard_tbl_within_tcells <-
+  pair_tbl_within_tcells %>%
+  crossing(state = all_states) %>%
+  mutate(
+    jaccard = pmap_dbl(
+      list(cell_id_a, cell_id_b, state),
+      function(cell_id_a, cell_id_b, state) {
+        gr_a <- state_ranges_by_cell[[cell_id_a]][[state]]
+        gr_b <- state_ranges_by_cell[[cell_id_b]][[state]]
+        jaccard_bp(gr_a, gr_b, empty_union_value = NA_real_)
+      }
+    )
+  ) %>%
+  transmute(
+    comparison_group = "Within cell type",
+    cell_type,
+    state,
+    individual_a,
+    individual_b,
+    jaccard
+  )
+
+# 1 vs 3 ---------------------------------------------------------------------------------------------------
+cell_types <- sort(unique(cell_manifest2_tcells$cell_type))
+individuals <- sort(unique(cell_manifest2_tcells$individual))
+cell_ids_available <- names(segments_tcells)
+
+pair_tbl_between_1v3_tcells <-
+  crossing(
+    cell_type = cell_types,
+    other_cell_type = cell_types,
+    individual_a = individuals,
+    individual_b = individuals
+  ) %>%
+  filter(other_cell_type != cell_type) %>%
+  filter(individual_a != individual_b) %>%
+  mutate(
+    cell_id_a = paste(individual_a, cell_type, sep = "__"),
+    cell_id_b = paste(individual_b, other_cell_type, sep = "__")
+  ) %>%
+  filter(cell_id_a %in% cell_ids_available, cell_id_b %in% cell_ids_available) %>%
+  select(cell_type, individual_a, individual_b, cell_id_a, cell_id_b)
+
+jaccard_tbl_between_1v3_tcells <-
+  pair_tbl_between_1v3_tcells %>%
+  crossing(state = all_states) %>%
+  mutate(
+    jaccard = pmap_dbl(
+      list(cell_id_a, cell_id_b, state),
+      function(cell_id_a, cell_id_b, state) {
+        gr_a <- state_ranges_by_cell[[cell_id_a]][[state]]
+        gr_b <- state_ranges_by_cell[[cell_id_b]][[state]]
+        jaccard_bp(gr_a, gr_b, empty_union_value = NA_real_)
+      }
+    )
+  ) %>%
+  transmute(
+    comparison_group = "Across cell types",
+    cell_type,
+    state,
+    individual_a,
+    individual_b,
+    jaccard
+  )
+```
+
+# Plot
+```{r}
+# Combine WITHIN & 1 + 3 and plot ----------------------------------------------------------------------------
+jaccard_tbl_1v3_tcells <-
+  bind_rows(jaccard_tbl_within_tcells, jaccard_tbl_between_1v3_tcells) %>%
+  mutate(comparison_group = factor(comparison_group, levels = c("Within cell type", "Across cell types")),
+         state = factor(state, levels = all_states)) %>%
+  arrange(comparison_group, cell_type, state, individual_a, individual_b)
+
+plot_df_prepped2_tcells <-
+  jaccard_tbl_1v3_tcells %>%
+  filter(!is.na(jaccard)) %>%
+  mutate(state = factor(state, levels = all_states))
+
+p <-
+  plot_df_prepped2_tcells %>%
+  ggplot(aes(x = state, y = jaccard, fill = cell_type)) +
+  geom_boxplot(
+    position = position_dodge2(width = 0.8, preserve = "single"),
+    outlier.alpha = 0.25) +
+  facet_grid(rows = vars(comparison_group)) +
+  scale_fill_grey(start = 0.4, end = 0.8) +
+  # ylim(c(0, 1)) +
+  theme_bw() +
+  theme(panel.grid.major.x = element_blank(),
+        panel.grid.minor.x = element_blank()) +
+  labs(
+    # title = "Per-state Jaccard similarity across individuals (EpiAtlas mnemonics)",
+    x = "EpiAtlas state mnemonic",
+    y = "Jaccard index (bp intersection / bp union)",
+    fill = "cell type")
+
+ggsave("plots/chromhmm_jaccard_within_and_between t cells.png",
+       plot   = p,
+       units  = "in",
+       dpi    = 600,
+       width  = 15 * 1,
+       height = 6  * 1)
+
+```
+

@@ -1,0 +1,2420 @@
+---
+title: "R Notebook"
+output:
+  html_document:
+    self_contained: false
+knit: (function(input, ...) rmarkdown::render(input, output_dir = tempdir()))
+---
+
+# Load libraries and set constants
+```{r}
+# Load constants
+suppressWarnings(suppressMessages(suppressPackageStartupMessages(source("00_setup.R"))))
+
+```
+
+# Read in cis-hBTLs
+```{r}
+consensus.all.spaas.rpkm.bed <- 
+  readRDS("objects/consensus.all.spaas.rpkm.bed.RDS") %>% 
+  keepSeqlevels(const_canonical_chromosomes, pruning.mode = "coarse")
+
+```
+
+###############################################################################
+#
+#   CONSOLIDATED AND ANNOTATED cis-hBTL GREAT ENRICHMENT WORKFLOWS
+#   ══════════════════════════════════════════════════════════════════════
+#
+#   This script contains two sequential workflows, each fully corrected
+#   and annotated with section-by-section commentary covering:
+#     1) What each section does and why
+#     2) Relevant theory and statistics
+#     3) Expected structure of intermediate results objects
+#
+#   WORKFLOW A: cis-hBTL GREAT Enrichment Analysis (baseline)
+#   WORKFLOW B: Refined with Expression-Association Tiers and External
+#              Functional Annotations
+#
+#   Inputs:  consensus.all.spaas.rpkm.bed  (GRanges object in R environment)
+#   Outputs: Keyword reference tibbles, enrichment tables, prioritized
+#            variant annotations, and a suite of diagnostic plots.
+#
+###############################################################################
+
+```{r}
+###############################################################################
+#
+#   ╔═══════════════════════════════════════════════════════════════════════╗
+#   ║   WORKFLOW A: cis-hBTL GREAT Enrichment Analysis (Baseline)        ║
+#   ╚═══════════════════════════════════════════════════════════════════════╝
+#
+###############################################################################
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# A.1  Define cell-type keyword reference tibble
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# ── What this section does ──────────────────────────────────────────────────
+# Creates two reference tibbles of regular expression patterns:
+#   (1) celltype_keywords — regex patterns capturing the known biology of each
+#       breast epithelial cell type (BC, LP, LC, SC), organized by functional
+#       category (e.g. "contractile", "hormone_response", "stemness").
+#   (2) cancer_keywords — regex patterns capturing breast cancer and general
+#       cancer/pathology terms.
+#
+# These will be used downstream to classify GREAT enrichment terms by whether
+# they match the expected biology of the query celltype ("self" match), a
+# different celltype ("other" match), or cancer/pathology biology.
+#
+# ── Relevant theory ─────────────────────────────────────────────────────────
+# The breast epithelium is organized into a cellular hierarchy:
+#   - Basal cells (BC): myoepithelial, contractile, ECM-producing, express
+#     KRT5/KRT14/TP63. They sit on the basement membrane and provide
+#     structural support via smooth muscle actin contraction.
+#   - Luminal progenitors (LP): proliferative, NOTCH-responsive, ELF5+,
+#     ALDH+ by FACS. They can give rise to both luminal subtypes and are
+#     the proposed cell-of-origin for basal-like breast cancers.
+#   - Luminal cells (LC): hormone-responsive (ER+/PR+), FOXA1/GATA3-driven,
+#     terminally differentiated, polarized with tight junctions.
+#   - Stromal cells (SC): fibroblasts, immune cells, endothelial cells of
+#     the tumor microenvironment. Produce cytokines, growth factors, drive
+#     angiogenesis and ECM remodeling.
+#
+# The keyword patterns are drawn from canonical marker studies:
+#   - Pellacani et al. 2016 (doi:10.1016/j.stem.2016.05.010)
+#   - Lim et al. 2009 (doi:10.1038/nm.1928)
+#   - Visvader & Stingl 2014 (doi:10.1101/gad.242511.114)
+#   - Nguyen et al. 2018 (doi:10.1038/s41467-018-04334-1)
+#
+# ── Expected structure ──────────────────────────────────────────────────────
+# celltype_keywords is a tibble with 3 columns:
+#   celltype (chr): "BC", "LP", "LC", or "SC"
+#   keyword_regex (chr): a regex pattern like "contract|actin.cytoskelet"
+#   keyword_category (chr): a functional label like "contractile"
+#
+# > celltype_keywords
+# # A tibble: 28 × 3
+#    celltype keyword_regex                                    keyword_category
+#    <chr>    <chr>                                            <chr>
+#  1 BC       myoepitheli|basal.*(cell|epithe)|basal.lamina   identity
+#  2 BC       contract|actin.cytoskelet|smooth.muscle|myosin  contractile
+#  3 BC       extracellular.matrix|collagen|laminin|integrin… ECM_adhesion
+#  ...
+#
+# cancer_keywords is a tibble with 2 columns:
+#   category (chr): "breast_cancer", "general_cancer", etc.
+#   keyword_regex (chr): a regex pattern
+#
+# > cancer_keywords
+# # A tibble: 6 × 2
+#   category          keyword_regex
+#   <chr>             <chr>
+# 1 breast_cancer     breast.*(cancer|carcinom|neoplas|tumor…
+# 2 general_cancer    oncogen|tumor.suppress|metastas|invasi…
+#  ...
+# ────────────────────────────────────────────────────────────────────────────
+
+celltype_keywords <-
+  tribble(
+    ~celltype, ~keyword_regex, ~keyword_category,
+    # ── Basal cells (BC): myoepithelial, contractile, ECM, basal identity ──
+    "BC", "myoepitheli|basal.*(cell|epithe)|basal.lamina",           "identity",
+    "BC", "contract|actin.cytoskelet|smooth.muscle|myosin",          "contractile",
+    "BC", "extracellular.matrix|collagen|laminin|integrin|focal.adhes|cell.substrate", "ECM_adhesion",
+    "BC", "epiderm|keratiniz|cornif|desmosom",                       "epithelial_barrier",
+    "BC", "hemidesmosom|basement.membrane",                          "basement_membrane",
+    "BC", "wound.heal|tissue.remodel",                               "remodeling",
+    "BC", "wnt|notch|hedgehog|hippo|yap|taz",                        "signaling",
+    # ── Luminal progenitor cells (LP) ──
+    "LP", "progenit|stem.cell|self.renew|multipoten",                "stemness",
+    "LP", "cell.cycle|mitot|mitosis|dna.replic|proliferat|cell.divis", "proliferation",
+    "LP", "notch|elf5|gata3|aldh",                                   "LP_markers",
+    "LP", "milk|lactat|secreto|alveol",                              "secretory",
+    "LP", "chromatin.remodel|epigenet|histone",                      "epigenetic",
+    "LP", "dna.damage|dna.repair|homologous.recombin|brca",          "DNA_repair",
+    # ── Luminal cells (LC): hormone response, differentiation ──
+    "LC", "estrogen|progester|androgen|hormone|steroid|nuclear.recept", "hormone_response",
+    "LC", "luminal|epithelial.cell.different|glandular",             "luminal_identity",
+    "LC", "tight.junction|apical|cell.polarity|apicobasal",         "polarity",
+    "LC", "ion.transport|chloride|sodium|potassium|transepitheli",   "ion_transport",
+    "LC", "foxa1|esr1|gata3|er.alpha",                              "LC_TFs",
+    "LC", "secretion|exocytosis|vesicle.transport",                  "secretion",
+    # ── Stromal cells (SC): fibroblast, immune, vasculature ──
+    "SC", "fibroblast|mesenchym|stromal",                            "identity",
+    "SC", "angiogenes|vasculat|endotheli|blood.vessel|vegf",        "angiogenesis",
+    "SC", "immune|inflam|cytokine|chemokine|interleukin|interferon|nf.kappa", "immune_signaling",
+    "SC", "adipocyte|adipogen|fat|lipid.metabol",                   "adipogenesis",
+    "SC", "tgf.beta|pdgf|fgf|bmp",                                  "growth_factors",
+    "SC", "migration|motility|chemotaxis",                           "migration"
+  )
+
+cancer_keywords <-
+  tribble(
+    ~category, ~keyword_regex,
+    "breast_cancer",     "breast.*(cancer|carcinom|neoplas|tumor|tumour)|mammary.*(cancer|neoplas|tumor|tumour)",
+    "general_cancer",    "oncogen|tumor.suppress|metastas|invasion|apoptosis|programmed.cell.death",
+    "cancer_hallmarks",  "angiogenes|immune.evas|growth.signal|anti.growth|replicat.immortal|genome.instabil",
+    "cancer_pathways",   "p53|rb|ras|mapk|pi3k|akt|mtor|myc|wnt.*signal|jak.stat|nf.kb",
+    "EMT",               "epithelial.mesenchym|emt|mesenchym.*transit|e.cadherin|vimentin",
+    "breast_pathology",  "dcis|lobular|ductal|fibrocyst|mastopath|mammoplasia"
+  )
+
+write_csv(celltype_keywords, "celltype_keyword_reference.csv")
+write_csv(cancer_keywords, "cancer_keyword_reference.csv")
+message("Saved keyword reference tibbles.")
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# A.2  Subset cis-hBTLs to enhancer-associated marks and build GRanges list
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# ── What this section does ──────────────────────────────────────────────────
+# Filters the full consensus.all.spaas.rpkm.bed GRanges object to retain only
+# loci where:
+#   (a) The histone mark is enhancer-associated (H3K27ac, H3K4me1, H3K4me3)
+#   (b) The association direction is spaa == TRUE (variant allele → peak
+#       presence, i.e., the non-reference allele is associated with the
+#       active chromatin mark being present)
+#
+# Then builds a named list of GRanges objects, one per celltype × mark
+# combination (e.g., "H3K27ac_BC", "H3K4me1_LP", etc.). Each GRanges is
+# reduce()'d to merge overlapping or adjacent regions, because GREAT
+# expects non-redundant input regions.
+#
+# ── Relevant theory ─────────────────────────────────────────────────────────
+# H3K27ac marks active enhancers and promoters. H3K4me1 marks poised and
+# active enhancers. H3K4me3 marks active promoters (and is sometimes
+# classified as a "promoter" mark rather than "enhancer" mark — its
+# inclusion here is reasonable because promoter-proximal variation that
+# alters H3K4me3 can still be captured by GREAT's regulatory domain model).
+#
+# The reduce() step is necessary because:
+#   - GREAT assigns each input region to genes via a regulatory domain model
+#     (basal + extension: 5 kb upstream, 1 kb downstream TSS, extended up
+#     to 1 Mb to nearest neighbor's basal domain).
+#   - If two overlapping regions map to the same regulatory domain, they
+#     would be double-counted in the binomial test, inflating significance.
+#   - reduce() merges overlapping ranges into a single range, ensuring each
+#     genomic interval is counted exactly once.
+#
+# The 20-region minimum is a practical threshold: GREAT's binomial test
+# compares observed region hits to expected under a uniform null. With
+# fewer than ~20 regions the test has very low power, and the fold
+# enrichment estimates become unstable (high variance in small samples).
+#
+# ── Expected structure ──────────────────────────────────────────────────────
+# enhancer_spaas: a GRanges with the same mcols as the input, but filtered
+#   to enhancer marks + spaa == TRUE. Typically ~40–70% of the original.
+#
+# > enhancer_spaas
+# GRanges object with 72174 ranges and 34 metadata columns:
+#        seqnames    ranges strand | region_identifier   mark celltype ...
+#   [1]     chr1   1406655      * | H3K27ac_BC_spaa_2 H3K27ac       BC ...
+#   ...
+#
+# spaa_gr_list: a named list of GRanges, length up to 12 (4 celltypes × 3
+#   marks), reduced. Names like "H3K27ac_BC", "H3K4me1_LP", etc.
+#
+# > spaa_gr_list[["H3K27ac_BC"]]
+# GRanges object with 8472 ranges and 0 metadata columns:
+#       seqnames      ranges strand
+#   [1]     chr1   1406655      *
+#   ...
+#
+# region_counts: a tibble with columns combo (chr) and n_regions (int).
+#
+# > region_counts
+# # A tibble: 12 × 2
+#    combo          n_regions
+#    <chr>              <int>
+#  1 H3K27ac_BC          8472
+#  2 H3K27ac_LC          6739
+#  ...
+# ────────────────────────────────────────────────────────────────────────────
+
+enhancer_marks <- c("H3K27ac", "H3K4me1", "H3K4me3")
+celltypes <- c("BC", "LP", "LC", "SC")
+
+enhancer_spaas <-
+  consensus.all.spaas.rpkm.bed %>%
+  filter(
+    mark %in% enhancer_marks,
+    spaa == TRUE
+  )
+
+spaa_gr_list <-
+  expand_grid(celltype = celltypes, mark = enhancer_marks) %>%
+  mutate(combo = paste0(mark, "_", celltype)) %>%
+  {set_names(.$combo, .$combo)} %>%
+  map(function(combo_name) {
+    parts <- str_split_1(combo_name, "_")
+    this_mark <- parts[1]
+    this_ct <- parts[2]
+
+    enhancer_spaas %>%
+      filter(
+        mark == this_mark,
+        celltype == this_ct
+      ) %>%
+      GenomicRanges::reduce()
+  })
+
+region_counts <-
+  imap(spaa_gr_list, function(gr, nm) {
+    tibble(combo = nm, n_regions = length(gr))
+  }) %>%
+  list_rbind()
+
+message("Region counts per celltype x mark combo:")
+print(region_counts)
+
+min_regions <- 20
+spaa_gr_list <-
+  spaa_gr_list[
+    map_int(spaa_gr_list, length) >= min_regions
+  ]
+
+message(
+  "Retained ", length(spaa_gr_list), " combos with >= ",
+  min_regions, " regions."
+)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# A.3  Run local GREAT enrichment for each celltype × mark combo
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# ── What this section does ──────────────────────────────────────────────────
+# For each celltype × mark GRanges, runs the local GREAT algorithm via
+# rGREAT::great() against three gene set collections:
+#   - GO:BP (Gene Ontology Biological Process)
+#   - MSigDB:H (Hallmark gene sets — 50 curated pathway summaries)
+#   - MSigDB:C2 (Curated gene sets — KEGG, Reactome, BioCarta, ~6000 sets)
+#
+# For each combination, getEnrichmentTable() extracts the enrichment
+# statistics table with min_region_hits = 2 (i.e., at least 2 input
+# regions must overlap a gene set's regulatory domain for the term to
+# appear in the output).
+#
+# ── Relevant theory ─────────────────────────────────────────────────────────
+# GREAT (Genomic Regions Enrichment of Annotations Tool; McLean et al.,
+# Nature Biotechnology 2010, doi:10.1038/nbt.1630) assigns biological
+# meaning to sets of non-coding genomic regions by:
+#
+#   1. Defining regulatory domains: each gene is assigned a "regulatory
+#      domain" — a genomic interval where cis-regulatory elements are
+#      likely to influence that gene. The default "basal plus extension"
+#      rule assigns 5 kb upstream and 1 kb downstream of the TSS as the
+#      basal domain, then extends up to 1 Mb in each direction until
+#      reaching another gene's basal domain.
+#
+#   2. Associating regions to genes: each input region is associated with
+#      the gene(s) whose regulatory domain(s) it overlaps.
+#
+#   3. Testing enrichment via a binomial test: for each gene set (e.g.,
+#      GO term), GREAT asks: "Is the fraction of the genome covered by
+#      the regulatory domains of genes in this set disproportionately
+#      represented among my input regions?" The null expectation is that
+#      input regions are uniformly distributed across the non-gap genome.
+#      The binomial test compares the observed number of region hits to
+#      the expected number under this null.
+#
+#   4. Also performs a hypergeometric test on gene counts (how many genes
+#      in the set are "hit" by at least one input region vs. expected).
+#
+# The local implementation in rGREAT (Gu & Hubschmann, Bioinformatics 2023,
+# doi:10.1093/bioinformatics/btac745) reproduces the algorithm using
+# Bioconductor TxDb annotation packages. We use
+# TxDb.Hsapiens.UCSC.hg38.knownGene for TSS definitions on hg38.
+#
+# Key columns in the output table:
+#   - id: term identifier (e.g., "GO:0007155 cell adhesion")
+#   - genome_fraction: fraction of non-gap genome in gene set reg. domains
+#   - observed_region_hits: number of input regions in those domains
+#   - fold_enrichment: observed / expected = obs / (n_regions * genome_fraction)
+#   - p_value: binomial test p-value
+#   - p_adjust: BH-corrected FDR
+#   - mean_tss_dist: mean distance from input regions to TSS of set genes
+#   - observed_gene_hits: number of genes in the set "hit"
+#   - gene_set_size: total genes annotated to the term
+#
+# ── Expected structure ──────────────────────────────────────────────────────
+# great_results is a nested named list:
+#   Level 1 keys: gene set collections ("GO:BP", "MSigDB:H", "MSigDB:C2")
+#   Level 2 keys: combo names ("H3K27ac_BC", "H3K4me1_LP", ...)
+#   Level 2 values: tibbles with ~9 columns (see above)
+#
+# > great_results[["GO:BP"]][["H3K27ac_BC"]]
+# # A tibble: 5,421 × 9
+#    id                               genome_fraction observed_region_hits
+#    <chr>                                      <dbl>                <int>
+#  1 GO:0007155 cell adhesion                  0.0312                  423
+#  2 GO:0030198 extracellular matrix…          0.0108                  189
+#  ...
+#    fold_enrichment  p_value p_adjust mean_tss_dist observed_gene_hits
+#              <dbl>    <dbl>    <dbl>         <dbl>              <int>
+#            1.60  1.2e-12  3.1e-09        142301                142
+#            2.06  4.5e-15  2.8e-11        108342                 78
+#  ...
+# ────────────────────────────────────────────────────────────────────────────
+
+gene_set_collections <- c("GO:BP", "MSigDB:H", "MSigDB:C2")
+
+great_results <-
+  set_names(gene_set_collections) %>%
+  map(function(gs_collection) {
+    message("Running GREAT with gene set: ", gs_collection)
+
+    imap(spaa_gr_list, function(gr, combo_name) {
+      message("  -> ", combo_name, " (", length(gr), " regions)")
+
+      if (length(gr) < min_regions) return(NULL)
+
+      res <-
+        tryCatch(
+          great(
+            gr,
+            gs_collection,
+            "TxDb.Hsapiens.UCSC.hg38.knownGene",
+            min_gene_set_size = 5
+          ),
+          error = function(e) {
+            warning("GREAT failed for ", combo_name, ": ", e$message)
+            return(NULL)
+          }
+        )
+
+      if (is.null(res)) return(NULL)
+
+      tryCatch(
+        getEnrichmentTable(res, min_region_hits = 2),
+        error = function(e) {
+          warning("getEnrichmentTable failed for ", combo_name, ": ", e$message)
+          return(NULL)
+        }
+      )
+    }) %>%
+      compact()
+  })
+
+message("GREAT enrichment complete.")
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# A.4  Assemble a unified results tibble
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# ── What this section does ──────────────────────────────────────────────────
+# Flattens the nested list structure of great_results into a single long-
+# format tibble with additional columns for mark, celltype, combo, and
+# gene_set_collection. This makes downstream filtering, annotation, and
+# visualization straightforward with standard dplyr operations.
+#
+# ── Relevant theory ─────────────────────────────────────────────────────────
+# No new statistical concepts here — this is a data reshaping step. The
+# nested list → long tibble transformation is a standard pattern in
+# functional programming with purrr: imap() over both nesting levels,
+# annotate each sub-tibble with its keys, then list_rbind() to stack.
+#
+# ── Expected structure ──────────────────────────────────────────────────────
+# all_enrichments: a tibble with columns from the GREAT enrichment table
+#   plus mark (chr), celltype (chr), combo (chr), gene_set_collection (chr).
+#
+# > all_enrichments
+# # A tibble: ~150,000 × 13
+#    id       genome_fraction observed_region_hits fold_enrichment p_value
+#    <chr>              <dbl>                <int>           <dbl>   <dbl>
+#  1 GO:0007… 0.0312                           423            1.60 1.2e-12
+#  ...
+#    p_adjust mean_tss_dist observed_gene_hits gene_set_size mark
+#       <dbl>         <dbl>              <int>         <int> <chr>
+#    3.1e-09        142301                142           478 H3K27ac
+#  ...
+#    celltype combo          gene_set_collection
+#    <chr>    <chr>          <chr>
+#    BC       H3K27ac_BC     GO:BP
+#  ...
+# ────────────────────────────────────────────────────────────────────────────
+
+all_enrichments <-
+  imap(great_results, function(combo_list, gs_collection) {
+    imap(combo_list, function(tbl, combo_name) {
+      if (is.null(tbl) || nrow(tbl) == 0) return(NULL)
+
+      parts <- str_split_1(combo_name, "_")
+      this_mark <- parts[1]
+      this_ct <- parts[2]
+
+      tbl %>%
+        as_tibble() %>%
+        mutate(
+          mark = this_mark,
+          celltype = this_ct,
+          combo = combo_name,
+          gene_set_collection = gs_collection
+        )
+    }) %>%
+      compact() %>%
+      list_rbind()
+  }) %>%
+  list_rbind()
+
+message(
+  "Total enrichment rows: ", nrow(all_enrichments),
+  " across ", n_distinct(all_enrichments$combo), " combos and ",
+  n_distinct(all_enrichments$gene_set_collection), " gene set collections."
+)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# A.5  Annotate terms with cell-type keyword matches
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# ── What this section does ──────────────────────────────────────────────────
+# For each enrichment term, regex-matches the term description against every
+# celltype's combined keyword set and the cancer keyword set. This produces
+# boolean annotation columns: matches_BC, matches_LP, matches_LC, matches_SC,
+# matches_cancer.
+#
+# The GO:BP term id column from local great() has the format
+# "GO:0007155 cell adhesion" — the accession prefix is stripped before
+# matching so the regex only hits the descriptive text. MSigDB terms
+# (e.g., "HALLMARK_TNFA_SIGNALING_VIA_NFKB") are already bare names and
+# are matched as-is after lowercasing.
+#
+# ── Relevant theory ─────────────────────────────────────────────────────────
+# This is a text classification task operating on controlled vocabulary
+# terms. The approach is deliberately simple (regex on term names) rather
+# than semantic (e.g., matching on gene membership). This means:
+#
+#   Strengths:
+#   - Fast, transparent, reproducible
+#   - Works across GO and MSigDB without needing gene ID mappings
+#
+#   Limitations:
+#   - Conservative: many biologically relevant terms will NOT match any
+#     keyword (e.g., "regulation of transcription by RNA pol II" is
+#     relevant to all cell types but matches no keyword set).
+#   - A term can match multiple celltype keyword sets simultaneously
+#     (e.g., "Wnt signaling" matches both BC and LP patterns).
+#   - False positives possible if regex is too broad.
+#
+# ── Expected structure ──────────────────────────────────────────────────────
+# all_enrichments gains 6 new columns:
+#   id_clean (chr): lowercased term with GO accession stripped
+#   matches_BC, matches_LP, matches_LC, matches_SC (lgl): keyword match flags
+#   matches_cancer (lgl): cancer/pathology keyword match flag
+#
+# > all_enrichments %>% select(id, id_clean, matches_BC, matches_cancer)
+# # A tibble: ~150,000 × 4
+#    id                           id_clean                    matches_BC matches_cancer
+#    <chr>                        <chr>                       <lgl>      <lgl>
+#  1 GO:0007155 cell adhesion     cell adhesion               FALSE      FALSE
+#  2 GO:0030198 extracellular m…  extracellular matrix organ… TRUE       FALSE
+#  3 HALLMARK_APOPTOSIS           hallmark_apoptosis          FALSE      TRUE
+#  ...
+# ────────────────────────────────────────────────────────────────────────────
+
+celltype_regex_lookup <-
+  celltype_keywords %>%
+  group_by(celltype) %>%
+  summarize(
+    combined_regex = paste(keyword_regex, collapse = "|"),
+    .groups = "drop"
+  )
+
+# cancer_combined_regex <-
+#   paste(cancer_keywords$keyword_regex, collapse = "|")
+
+all_enrichments <-
+  all_enrichments %>%
+  mutate(
+    id_clean = tolower(str_remove(id, "^GO:\\d+\\s*")),
+    matches_BC = str_detect(
+      id_clean,
+      celltype_regex_lookup$combined_regex[celltype_regex_lookup$celltype == "BC"]
+    ),
+    matches_LP = str_detect(
+      id_clean,
+      celltype_regex_lookup$combined_regex[celltype_regex_lookup$celltype == "LP"]
+    ),
+    matches_LC = str_detect(
+      id_clean,
+      celltype_regex_lookup$combined_regex[celltype_regex_lookup$celltype == "LC"]
+    ),
+    matches_SC = str_detect(
+      id_clean,
+      celltype_regex_lookup$combined_regex[celltype_regex_lookup$celltype == "SC"]
+    ),
+    matches_cancer = str_detect(id_clean, cancer_combined_regex)
+  )
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# A.6  Compute relative cell-type enrichment scores
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# ── What this section does ──────────────────────────────────────────────────
+# For each celltype × mark combo, among terms passing FDR < 0.05:
+#   - Counts how many terms match each celltype's keyword set
+#   - Normalizes to the total number of significant terms
+#   - Also counts cancer/pathology term matches
+#
+# This produces a "relative term enrichment" table: does celltype X's set
+# of significant terms disproportionately contain X-related biology?
+#
+# ── Relevant theory ─────────────────────────────────────────────────────────
+# This is conceptually a specificity metric. If cis-hBTLs are genuinely
+# cell-type-specific regulatory variants, we expect:
+#   - BC cis-hBTLs → enriched terms biased toward BC biology
+#   - LP cis-hBTLs → enriched terms biased toward LP biology
+#   - etc.
+#
+# The "diagonal dominance" pattern (self > others) in the resulting
+# heatmap would indicate that the variant-histone linkages capture
+# cell-type-specific regulatory programs rather than generic chromatin
+# variation.
+#
+# The FDR threshold of 0.05 uses Benjamini-Hochberg correction, which
+# controls the expected proportion of false discoveries among rejected
+# hypotheses. This is appropriate for exploratory enrichment analysis
+# where we expect many true positives.
+#
+# ── Expected structure ──────────────────────────────────────────────────────
+# relative_enrichment: a tibble with columns:
+#   gene_set_collection, mark, celltype, n_sig_terms,
+#   n_match_BC, n_match_LP, n_match_LC, n_match_SC, n_match_cancer,
+#   prop_BC, prop_LP, prop_LC, prop_SC, prop_cancer
+#
+# > relative_enrichment
+# # A tibble: ~36 × 15
+#    gene_set_collection mark    celltype n_sig_terms n_match_BC prop_BC ...
+#    <chr>               <chr>   <chr>          <int>      <int>   <dbl>
+#  1 GO:BP               H3K27ac BC               312         47   0.151
+#  2 GO:BP               H3K27ac LC               287         12   0.042
+#  ...
+# ────────────────────────────────────────────────────────────────────────────
+
+sig_threshold <- 0.05
+
+relative_enrichment <-
+  all_enrichments %>%
+  filter(p_adjust < sig_threshold) %>%
+  group_by(gene_set_collection, mark, celltype) %>%
+  summarize(
+    n_sig_terms = n(),
+    n_match_BC = sum(matches_BC, na.rm = TRUE),
+    n_match_LP = sum(matches_LP, na.rm = TRUE),
+    n_match_LC = sum(matches_LC, na.rm = TRUE),
+    n_match_SC = sum(matches_SC, na.rm = TRUE),
+    n_match_cancer = sum(matches_cancer, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    prop_BC = n_match_BC / n_sig_terms,
+    prop_LP = n_match_LP / n_sig_terms,
+    prop_LC = n_match_LC / n_sig_terms,
+    prop_SC = n_match_SC / n_sig_terms,
+    prop_cancer = n_match_cancer / n_sig_terms
+  )
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# A.7  Visualization: Top enriched terms per combo (bar plots)
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# ── What this section does ──────────────────────────────────────────────────
+# For each histone mark, generates a faceted horizontal bar chart showing
+# the top 15 GO:BP terms (by FDR) per celltype. Bars are colored by
+# whether the term matches the query celltype's keyword set ("self"),
+# another celltype's set ("other"), cancer keywords, or none ("general").
+#
+# ── Relevant theory ─────────────────────────────────────────────────────────
+# The fold enrichment on the x-axis is:
+#   FE = observed_region_hits / (n_input_regions * genome_fraction)
+#
+# FE > 1 means more input regions overlap gene set regulatory domains than
+# expected under a uniform distribution. Higher FE = more concentrated
+# overlap. The FDR-sorted selection ensures we show the most statistically
+# confident terms, while the color coding reveals at a glance whether
+# those terms align with expected cell-type biology.
+#
+# ── Expected structure ──────────────────────────────────────────────────────
+# Three PNG files saved to plots/:
+#   plots/top_GO_BP_terms_H3K27ac_v1.png
+#   plots/top_GO_BP_terms_H3K4me1_v1.png
+#   plots/top_GO_BP_terms_H3K4me3_v1.png
+#
+# Each contains a 2×2 facet grid (one panel per celltype) with up to 15
+# horizontal bars per panel, colored by match type.
+# ────────────────────────────────────────────────────────────────────────────
+
+# top_n_terms <- 15
+# 
+# top_terms_bp <-
+#   all_enrichments %>%
+#   filter(
+#     gene_set_collection == "GO:BP",
+#     p_adjust < sig_threshold
+#   ) %>%
+#   group_by(mark, celltype) %>%
+#   slice_min(order_by = p_adjust, n = top_n_terms, with_ties = FALSE) %>%
+#   ungroup() %>%
+#   mutate(
+#     id_short = str_trunc(
+#       str_replace_all(id, "^GO:\\d+ ", ""),
+#       width = 60
+#     )
+#   )
+# 
+# plot_top_terms <- function(this_mark) {
+#   plot_data <-
+#     top_terms_bp %>%
+#     filter(mark == this_mark) %>%
+#     mutate(
+#       match_type = case_when(
+#         (celltype == "BC" & matches_BC) |
+#           (celltype == "LP" & matches_LP) |
+#           (celltype == "LC" & matches_LC) |
+#           (celltype == "SC" & matches_SC) ~ "Self celltype",
+#         matches_BC | matches_LP | matches_LC | matches_SC ~ "Other celltype",
+#         matches_cancer ~ "Cancer/pathology",
+#         TRUE ~ "General"
+#       )
+#     )
+# 
+#   if (nrow(plot_data) == 0) return(NULL)
+# 
+#   ggplot(
+#     plot_data,
+#     aes(
+#       x = fold_enrichment,
+#       y = reorder(id_short, fold_enrichment),
+#       fill = match_type
+#     )
+#   ) +
+#     geom_col() +
+#     facet_wrap(~ celltype, scales = "free_y", ncol = 2) +
+#     scale_fill_manual(
+#       values = c(
+#         "Self celltype" = "#2166AC",
+#         "Other celltype" = "#B2182B",
+#         "Cancer/pathology" = "#762A83",
+#         "General" = "gray60"
+#       ),
+#       name = "Term match"
+#     ) +
+#     labs(
+#       x = "Fold enrichment",
+#       y = NULL,
+#       title = paste0("Top GO:BP terms enriched in cis-hBTL loci — ", this_mark),
+#       subtitle = paste0("FDR < ", sig_threshold, ", top ", top_n_terms, " per celltype")
+#     ) +
+#     theme_bw() +
+#     theme(
+#       panel.grid = element_blank(),
+#       strip.background = element_rect(fill = "gray90"),
+#       axis.text.y = element_text(size = 7),
+#       legend.position = "bottom"
+#     )
+# }
+# 
+# walk(enhancer_marks, function(mk) {
+#   p <- plot_top_terms(mk)
+#   if (!is.null(p)) {
+#     ggsave(
+#       paste0("plots/top_GO_BP_terms_", mk, "_v1.png"),
+#       p, width = 14, height = 10, dpi = 600
+#     )
+#     message("Saved top-terms plot for ", mk)
+#   }
+# })
+
+```
+
+```{r}
+# ═══════════════════════════════════════════════════════════════════════════════
+# A.8  Visualization: Relative term enrichment heatmaps
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# ── What this section does ──────────────────────────────────────────────────
+# Creates a heatmap where:
+#   - Rows = query celltype (which cis-hBTL set the enrichment came from)
+#   - Columns = keyword celltype (which biology the term represents)
+#   - Fill = proportion of significant terms matching that keyword set
+#   - Faceted by histone mark
+#
+# If the cis-hBTLs capture cell-type-specific biology, the diagonal should
+# be "hot" (higher proportion) relative to off-diagonal cells.
+#
+# ── Relevant theory ─────────────────────────────────────────────────────────
+# This is a visual representation of the specificity question: among the
+# gene sets significantly enriched near BC cis-hBTLs, what fraction are
+# "BC terms" vs. "LP terms" vs. "LC terms" vs. "SC terms"?
+#
+# The viridis color scale is used for perceptual uniformity and
+# colorblindness accessibility.
+#
+# ── Expected structure ──────────────────────────────────────────────────────
+# One PNG per gene set collection:
+#   plots/relative_enrichment_heatmap_GO_BP_v1.png
+#   plots/relative_enrichment_heatmap_MSigDB_H_v1.png
+#   plots/relative_enrichment_heatmap_MSigDB_C2_v1.png
+#
+# Each shows a 4×4 tile grid (4 celltypes on each axis) faceted by mark.
+# ────────────────────────────────────────────────────────────────────────────
+
+relative_long <-
+  relative_enrichment %>%
+  select(gene_set_collection, mark, celltype,
+         prop_BC, prop_LP, prop_LC, prop_SC) %>%
+  pivot_longer(
+    cols = starts_with("prop_"),
+    names_to = "keyword_celltype",
+    values_to = "proportion"
+  ) %>%
+  mutate(
+    keyword_celltype = str_remove(keyword_celltype, "^prop_"),
+    celltype = factor(celltype, levels = celltypes),
+    keyword_celltype = factor(keyword_celltype, levels = celltypes)
+  )
+
+# ── A.8  plot_relative_heatmap: log2(proportion) fill ────────────────────────
+plot_relative_heatmap <- function(gs_coll) {
+  plot_data <-
+    relative_long %>%
+    filter(gene_set_collection == gs_coll)
+
+  if (nrow(plot_data) == 0) return(NULL)
+
+  ggplot(
+    plot_data,
+    aes(x = keyword_celltype, y = celltype, fill = proportion)
+  ) +
+    geom_tile(color = "white", linewidth = 0.5) +
+    geom_text(
+      aes(label = sprintf("%.1f%%", proportion * 100)),
+      size = 3, color = "black"
+    ) +
+    facet_wrap(~ mark, ncol = 3) +
+    scale_fill_viridis_c(
+      option = "viridis", na.value = "white",
+      limits = c(0, NA),
+      labels = scales::percent_format(),
+      name = "Proportion of\nsignificant terms"
+    ) +
+    scale_x_discrete(expand = c(0, 0)) +
+    scale_y_discrete(expand = c(0, 0)) +
+    labs(
+      x = "Keyword celltype",
+      y = "Query celltype (cis-hBTL source)",
+      title = paste0("Relative cell-type term enrichment — ", gs_coll),
+      subtitle = paste0(
+        "Fraction of significant terms (FDR < ", sig_threshold,
+        ") matching each celltype's keyword set"
+      )
+    ) +
+    theme_bw() +
+    theme(
+      panel.grid = element_blank(),
+      strip.background = element_rect(fill = "gray90"),
+      legend.position = "right"
+    )
+}
+
+walk(gene_set_collections, function(gs) {
+  p <- plot_relative_heatmap(gs)
+  if (!is.null(p)) {
+    gs_safe <- str_replace_all(gs, ":", "_")
+    ggsave(
+      paste0("plots/relative_enrichment_heatmap_", gs_safe, "_v1.png"),
+      p, width = 12, height = 5, dpi = 600
+    )
+    message("Saved relative enrichment heatmap for ", gs)
+  }
+})
+
+```
+
+# Cancer enrichment
+```{r}
+# ═══════════════════════════════════════════════════════════════════════════════
+# A.10  Cancer and breast pathology term analysis
+# ═══════════════════════════════════════════════════════════════════════════════
+
+cancer_terms <-
+  all_enrichments %>%
+  filter(matches_cancer == TRUE, p_adjust < sig_threshold) %>%
+  arrange(p_adjust) %>%
+  select(
+    gene_set_collection, mark, celltype, id,
+    fold_enrichment, p_value, p_adjust, observed_region_hits,
+    mean_tss_dist
+  )
+
+message(
+  "Cancer/pathology terms with FDR < ", sig_threshold, ": ",
+  nrow(cancer_terms), " rows"
+)
+
+cancer_summary <-
+  cancer_terms %>%
+  group_by(gene_set_collection, mark, celltype) %>%
+  summarize(
+    n_cancer_terms         = n(),
+    median_fold_enrichment = median(fold_enrichment),
+    best_p_adjust          = min(p_adjust),
+    .groups                = "drop"
+  ) %>%
+  mutate(
+    celltype       = factor(celltype, levels = vector_celltypes),
+    log2_median_fe = log2(median_fold_enrichment)
+  )
+
+p_cancer <-
+  ggplot(
+    cancer_summary,
+    aes(x = celltype, y = log2_median_fe, fill = celltype)
+  ) +
+  geom_col() +
+  # geom_text(
+  #   aes(label = n_cancer_terms),
+  #   vjust = -0.4,
+  #   size  = 3
+  # ) +
+  geom_hline(yintercept = 0, linewidth = 0.3) +
+  facet_grid(gene_set_collection ~ mark, scales = "free_y") +
+  scale_fill_manual(
+    values = vector_celltype_colors_light,
+    guide  = "none"
+  ) +
+  scale_y_continuous(limits = c(0, 1)) +
+  labs(
+    x        = "cell type",
+    y        = "median log\u2082 fold enrichment",
+    title    = "Cancer and breast pathology term enrichment across cis-hBTL sets",
+    subtitle = paste0("FDR < ", sig_threshold, ". Bar labels = number of significant terms.")
+  ) +
+  theme_bw() +
+  theme(
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    strip.background = element_rect(fill = "gray90"),
+    legend.position  = "right"
+  )
+
+ggsave(
+  "plots/cancer_pathology_term_counts_v3.png",
+  p_cancer,
+  width  = 11 * 0.8,
+  height = 7  * 0.8,
+  dpi    = 600
+)
+
+```
+
+```{r}
+enhancer_tbl <-
+  as.data.frame(enhancer_spaas) %>%
+  as_tibble() %>%
+  mutate(
+    seqnames = as.character(seqnames),
+    strand = as.character(strand)
+  ) %>%
+  mutate(
+    expr_fdr_max = pmax(
+      wilcox_test_p_val_fdr_adj,
+      t_test_p_val_fdr_adj,
+      na.rm = FALSE
+    ),
+    expr_pval_min = pmin(
+      wilcox_test_p_val,
+      t_test_p_val,
+      na.rm = FALSE
+    ),
+    expr_tier = case_when(
+      !is.na(wilcox_test_p_val_fdr_adj) &
+        !is.na(t_test_p_val_fdr_adj) &
+        wilcox_test_p_val_fdr_adj < 0.05 &
+        t_test_p_val_fdr_adj < 0.05 ~ "Tier 1: expression-linked",
+      (!is.na(wilcox_test_p_val_fdr_adj) & wilcox_test_p_val_fdr_adj < 0.05) |
+        (!is.na(t_test_p_val_fdr_adj) & t_test_p_val_fdr_adj < 0.05) |
+        (!is.na(wilcox_test_p_val) & !is.na(t_test_p_val) &
+           wilcox_test_p_val < 0.05 & t_test_p_val < 0.05) ~ "Tier 2: suggestive",
+      TRUE ~ "Tier 3: no expression link"
+    ),
+    expr_score = -log10(pmax(expr_pval_min, 1e-300))
+  )
+
+tier_summary <-
+  enhancer_tbl %>%
+  count(mark, celltype, expr_tier) %>%
+  pivot_wider(
+    names_from = expr_tier,
+    values_from = n,
+    values_fill = 0
+  )
+
+message("Expression-association tier distribution:")
+print(tier_summary)
+
+```
+
+```{r}
+# ═══════════════════════════════════════════════════════════════════════════════
+# B.2  CADD scores via GenomicScores
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# ── What this section does ──────────────────────────────────────────────────
+# Queries CADD v1.6 PHRED scores for each unique variant position via the
+# GenomicScores Bioconductor package. CADD integrates >60 genomic features
+# (conservation, epigenetics, gene models, protein structure predictions)
+# into a single deleteriousness meta-score.
+#
+# The gscores() function returns a 3-column matrix (one CADD PHRED score
+# per possible alternate allele at each SNP position). Since we do not
+# have ref/alt allele information in our GRanges, we take pmax() across
+# the three — the maximum CADD score across possible substitutions — which
+# is the standard approach for regulatory variant screening where the
+# question is "is this genomic position under constraint?" rather than
+# "is this specific substitution deleterious?"
+#
+# ── Relevant theory ─────────────────────────────────────────────────────────
+# CADD (Combined Annotation Dependent Depletion; Kircher et al., Nature
+# Genetics 2014, doi:10.1038/ng.2892; Rentzsch et al., Nucleic Acids Res.
+# 2019, doi:10.1093/nar/gky1016; Schubach et al., Nucleic Acids Res.
+# 2024, doi:10.1093/nar/gkad989) trains a logistic regression model to
+# distinguish simulated de novo variants (drawn uniformly from the
+# genome, representing a mix of neutral and deleterious) from variants
+# that have become fixed since human-chimpanzee divergence (overwhelmingly
+# neutral, having survived millions of years of purifying selection).
+#
+# The raw score is transformed to a PHRED-like scale:
+#   PHRED = -10 * log10(rank / total_possible_SNVs)
+#
+# Interpretation:
+#   PHRED >= 10: top 10% most deleterious possible substitutions
+#   PHRED >= 20: top 1%
+#   PHRED >= 30: top 0.1%
+#
+# For non-coding regulatory variants, CADD captures conservation,
+# chromatin state, TF binding potential, and neighborhood gene context.
+# Higher CADD scores at cis-hBTL positions suggest the variant sits at
+# a constrained regulatory position, strengthening the case for
+# functional impact.
+#
+# ── Expected structure ──────────────────────────────────────────────────────
+# enhancer_tbl gains column cadd_phred (dbl). Many variants will have
+# CADD scores of 0 (no evidence of constraint) or 10-20 (moderate).
+#
+# Console output:
+#   CADD scores joined. Summary:
+#     Annotated: 66813
+#     Missing:   5361
+#     Median CADD PHRED: 10
+# ────────────────────────────────────────────────────────────────────────────
+
+# cadd_available <- FALSE
+# 
+# tryCatch({
+#   library(GenomicScores)
+#   cadd <- getGScores("cadd.v1.6.hg38", accept.license = TRUE)
+#   cadd_available <- TRUE
+#   message("CADD v1.6 hg38 loaded via GenomicScores.")
+# }, error = function(e) {
+#   message(
+#     "GenomicScores CADD retrieval failed: ", e$message,
+#     "\nFalling back to alternative annotation approach."
+#   )
+# })
+# 
+# if (cadd_available) {
+#   variant_gr <-
+#     enhancer_tbl %>%
+#     distinct(seqnames, start, end, rs) %>%
+#     makeGRangesFromDataFrame(keep.extra.columns = TRUE)
+# 
+#   cadd_scores <- gscores(cadd, variant_gr)
+# 
+#   cadd_tbl <-
+#     cadd_scores %>%
+#     as_tibble() %>%
+#     mutate(
+#       cadd_phred = pmax(default.V1, default.V2, default.V3, na.rm = TRUE),
+#       seqnames = as.character(seqnames)
+#     ) %>%
+#     select(seqnames, start, end, rs, cadd_phred)
+# 
+#   enhancer_tbl <-
+#     enhancer_tbl %>%
+#     left_join(cadd_tbl, by = c("seqnames", "start", "end", "rs"))
+# 
+#   message("CADD scores joined. Summary:")
+#   message("  Annotated: ", sum(!is.na(enhancer_tbl$cadd_phred)))
+#   message("  Missing:   ", sum(is.na(enhancer_tbl$cadd_phred)))
+#   message("  Median CADD PHRED: ", median(enhancer_tbl$cadd_phred, na.rm = TRUE))
+# }
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# B.3  RegulomeDB annotation via haploR
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# ── What this section does ──────────────────────────────────────────────────
+# Queries RegulomeDB for each unique rs ID via the haploR package.
+# RegulomeDB integrates ENCODE/Roadmap ChIP-seq, DNase-seq, eQTL, and
+# motif data to score the likelihood that a variant affects gene regulation.
+#
+# The output includes both global regulatory ranking (1a–7 categorical
+# scale) and tissue-specific probability scores. We extract the breast
+# and mammary gland-specific scores, which are directly relevant.
+#
+# The rs ID matching is non-trivial: RegulomeDB returns rs IDs spread
+# across multiple rsids* columns (because one genomic position can have
+# multiple dbSNP entries). We pivot these long, filter to our query set,
+# and deduplicate.
+#
+# ── Relevant theory ─────────────────────────────────────────────────────────
+# RegulomeDB (Boyle et al., Genome Research 2012, doi:10.1101/gr.137323.112)
+# assigns categorical scores based on the depth of regulatory evidence:
+#
+#   Category 1 (a–f): Likely to affect binding and linked to expression
+#     1a: eQTL + TF binding + matched TF motif + matched DNase footprint
+#         + DNase peak
+#     1b–f: progressively less evidence
+#
+#   Category 2 (a–c): Likely to affect binding
+#     TF binding + matched motif + DNase footprint (no eQTL)
+#
+#   Category 3–7: Decreasing evidence
+#     3: TF binding or DNase only
+#     4–7: minimal evidence
+#
+# The tissue-specific scores (available in RegulomeDB v2+) provide a
+# continuous probability (0–1) of regulatory function in specific tissues,
+# trained on tissue-specific DNase and histone mark data. The "breast"
+# and "mammary gland" scores are the most relevant for our analysis.
+#
+# ── Expected structure ──────────────────────────────────────────────────────
+# enhancer_tbl gains columns:
+#   regulome_ranking (chr): "1a", "2b", "3a", "7", etc.
+#   regulome_probability (dbl): global probability (0–1)
+#   breast_score (dbl): breast tissue-specific probability
+#   mammary_score (dbl): mammary gland-specific probability
+#   epithelium_score (dbl): epithelium-specific probability
+#   has_chip, has_accessibility, has_qtl (lgl): feature flags
+#   regulome_rank (int): numeric rank 1–15 from categorical score
+#   high_regulome (lgl): TRUE if rank <= 9 (score <= 2c)
+#
+# Console output:
+#   RegulomeDB annotation complete.
+#     Matched variants: 58429
+#     High regulatory evidence (score <= 2c): 3142
+#     Breast-specific scores available: 58429
+# ────────────────────────────────────────────────────────────────────────────
+
+# regulome_available <- FALSE
+# 
+# tryCatch({
+#   library(haploR)
+#   regulome_available <- TRUE
+# }, error = function(e) {
+#   message("haploR not available: ", e$message)
+# })
+# 
+# if (regulome_available) {
+#   unique_rs <-
+#     enhancer_tbl %>%
+#     filter(!is.na(rs), rs != "") %>%
+#     pull(rs) %>%
+#     unique()
+# 
+#   message("Querying RegulomeDB for ", length(unique_rs), " unique rs IDs...")
+# 
+#   batch_size <- 100
+#   rs_batches <- split(unique_rs, ceiling(seq_along(unique_rs) / batch_size))
+# 
+#   regulome_results <-
+#     imap(rs_batches, function(batch, batch_idx) {
+#       message("  Batch ", batch_idx, "/", length(rs_batches))
+#       tryCatch({
+#         res <- regulomeSummary(batch, genomeAssembly = "GRCh38", timeout = 120)
+#         if (is.data.frame(res)) return(as_tibble(res))
+#         else if (is.list(res) && "res.table" %in% names(res)) return(as_tibble(res$res.table))
+#         return(NULL)
+#       }, error = function(e) {
+#         message("    Batch ", batch_idx, " failed: ", e$message)
+#         return(NULL)
+#       })
+#     }) %>%
+#     compact() %>%
+#     list_rbind()
+# 
+#   if (nrow(regulome_results) > 0) {
+#     rsid_cols <- names(regulome_results)[str_detect(names(regulome_results), "^rsids")]
+# 
+#     regulome_clean <-
+#       regulome_results %>%
+#       mutate(row_id = row_number()) %>%
+#       pivot_longer(
+#         cols = all_of(rsid_cols),
+#         names_to = "rsid_source",
+#         values_to = "rs"
+#       ) %>%
+#       filter(!is.na(rs), rs != "") %>%
+#       filter(rs %in% unique_rs) %>%
+#       select(
+#         rs, row_id,
+#         regulome_ranking = regulome_score.ranking,
+#         regulome_probability = regulome_score.probability,
+#         breast_score = `regulome_score.tissue_specific_scores.breast`,
+#         mammary_score = `regulome_score.tissue_specific_scores.mammary gland`,
+#         epithelium_score = `regulome_score.tissue_specific_scores.epithelium`,
+#         has_chip = features.ChIP,
+#         has_accessibility = features.Chromatin_accessibility,
+#         has_qtl = features.QTL
+#       ) %>%
+#       mutate(
+#         regulome_probability = as.numeric(regulome_probability),
+#         breast_score = as.numeric(breast_score),
+#         mammary_score = as.numeric(mammary_score),
+#         epithelium_score = as.numeric(epithelium_score),
+#         has_chip = as.logical(has_chip),
+#         has_accessibility = as.logical(has_accessibility),
+#         has_qtl = as.logical(has_qtl)
+#       ) %>%
+#       arrange(rs, desc(regulome_probability)) %>%
+#       distinct(rs, .keep_all = TRUE) %>%
+#       select(-row_id)
+# 
+#     regulome_rank_map <-
+#       c(
+#         "1a" = 1, "1b" = 2, "1c" = 3, "1d" = 4, "1e" = 5, "1f" = 6,
+#         "2a" = 7, "2b" = 8, "2c" = 9,
+#         "3a" = 10, "3b" = 11,
+#         "4" = 12, "5" = 13, "6" = 14, "7" = 15
+#       )
+# 
+#     regulome_clean <-
+#       regulome_clean %>%
+#       mutate(
+#         regulome_rank = regulome_rank_map[regulome_ranking],
+#         high_regulome = !is.na(regulome_rank) & regulome_rank <= 9
+#       )
+# 
+#     enhancer_tbl <-
+#       enhancer_tbl %>%
+#       left_join(regulome_clean, by = "rs")
+# 
+#     message("RegulomeDB annotation complete.")
+#     message("  Matched variants: ", sum(!is.na(enhancer_tbl$regulome_ranking)))
+#     message(
+#       "  High regulatory evidence (score <= 2c): ",
+#       sum(enhancer_tbl$high_regulome, na.rm = TRUE)
+#     )
+#     message(
+#       "  Breast-specific scores available: ",
+#       sum(!is.na(enhancer_tbl$breast_score))
+#     )
+#   }
+# }
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# B.4  GWAS catalog overlap — breast cancer loci
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# ── What this section does ──────────────────────────────────────────────────
+# Checks whether any cis-hBTL rs IDs overlap known breast cancer GWAS hits
+# from the NHGRI-EBI GWAS catalog, using the gwascat Bioconductor package.
+#
+# ── Relevant theory ─────────────────────────────────────────────────────────
+# GWAS catalog variants are "lead SNPs" from genome-wide association
+# studies — they tag genomic regions statistically associated with breast
+# cancer risk, but are not necessarily the causal variants themselves.
+# Overlap with a GWAS hit means the cis-hBTL variant is either the
+# lead SNP itself or is in very close genomic proximity. True causal
+# overlap would require fine-mapping comparison (e.g., credible sets from
+# Fachal et al. 2020, doi:10.1038/s41588-019-0537-1), but lead-SNP
+# overlap is a useful first-pass screen.
+#
+# ── Expected structure ──────────────────────────────────────────────────────
+# enhancer_tbl gains column in_breast_gwas (lgl): TRUE if the variant's
+#   position overlaps a breast cancer GWAS hit.
+#
+# Console output:
+#   Breast cancer GWAS hits: 4231
+#   cis-hBTLs overlapping breast cancer GWAS: 17
+# ────────────────────────────────────────────────────────────────────────────
+
+# gwas_overlap_available <- FALSE
+# 
+# tryCatch({
+#   library(gwascat)
+#   gwas_overlap_available <- TRUE
+# }, error = function(e) {
+#   message("gwascat not available: ", e$message)
+# })
+# 
+# if (gwas_overlap_available) {
+#   gwas_cat <-
+#     tryCatch(makeCurrentGwascat(), error = function(e) {
+#       message("GWAS catalog download failed: ", e$message)
+#       NULL
+#     })
+# 
+#   if (!is.null(gwas_cat)) {
+#     breast_gwas <-
+#       gwas_cat %>%
+#       filter(
+#         str_detect(
+#           tolower(`DISEASE/TRAIT`),
+#           "breast.*(cancer|carcinom|neoplas)|mammary.*(cancer|carcinom)"
+#         )
+#       )
+# 
+#     message("Breast cancer GWAS hits: ", length(breast_gwas))
+# 
+#     variant_gr <-
+#       enhancer_tbl %>%
+#       distinct(seqnames, start, end, rs) %>%
+#       makeGRangesFromDataFrame(keep.extra.columns = TRUE)
+# 
+#     olaps <- findOverlaps(variant_gr, breast_gwas, type = "any")
+#     gwas_hit_rs <- variant_gr$rs[queryHits(olaps)] %>% unique()
+# 
+#     enhancer_tbl <-
+#       enhancer_tbl %>%
+#       mutate(in_breast_gwas = rs %in% gwas_hit_rs)
+# 
+#     message("cis-hBTLs overlapping breast cancer GWAS: ", length(gwas_hit_rs))
+#   }
+# }
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# B.5  Define composite functional priority score
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# ── What this section does ──────────────────────────────────────────────────
+# Combines expression-association, CADD, RegulomeDB, and GWAS evidence
+# into a single composite priority score per variant, using a weighted
+# average. Weights: expression 40%, CADD 25%, RegulomeDB 20%, GWAS 15%.
+#
+# The breast tissue-specific RegulomeDB probability is used when
+# available (a more informative signal than the generic categorical rank
+# for a breast-focused analysis), falling back to the inverted generic
+# rank otherwise.
+#
+# ── Relevant theory ─────────────────────────────────────────────────────────
+# This is a simple multi-evidence integration approach. More sophisticated
+# methods exist (e.g., Bayesian integration as in PAINTOR; Kichaev et al.
+# 2014) but require calibrated prior probabilities and LD structure.
+# The weighted-average approach is transparent, interpretable, and
+# appropriate for a first-pass prioritization.
+#
+# Expression association gets the highest weight because it represents
+# direct evidence of transcriptional consequence in the experimental
+# system (these individuals, these cells). CADD captures sequence-level
+# constraint and is genome-wide but agnostic to tissue context. RegulomeDB
+# provides tissue-aware regulatory evidence from ENCODE/Roadmap. GWAS
+# overlap is binary and sparse but the strongest disease-relevance signal.
+#
+# ── Expected structure ──────────────────────────────────────────────────────
+# enhancer_tbl gains columns:
+#   expr_component (dbl): 0–1, from -log10(p) normalized
+#   cadd_component (dbl): 0–1, from PHRED/40
+#   regulome_component (dbl): 0–1, from breast score or inverted rank
+#   gwas_component (dbl): 0 or 1
+#   functional_priority_score (dbl): weighted average, 0–1
+#
+# > enhancer_tbl %>%
+# +   filter(functional_priority_score > 0.5) %>%
+# +   select(rs, mark, celltype, functional_priority_score) %>%
+# +   head()
+# # A tibble: 6 × 4
+#   rs          mark    celltype functional_priority_score
+#   <chr>       <chr>   <chr>                        <dbl>
+# 1 rs12345678  H3K27ac BC                           0.612
+# ...
+# ────────────────────────────────────────────────────────────────────────────
+
+# has_cadd <- "cadd_phred" %in% names(enhancer_tbl)
+# has_regulome <- "regulome_rank" %in% names(enhancer_tbl)
+# has_breast_score <- "breast_score" %in% names(enhancer_tbl)
+# has_gwas <- "in_breast_gwas" %in% names(enhancer_tbl)
+# 
+# enhancer_tbl <-
+#   enhancer_tbl %>%
+#   mutate(
+#     expr_component = pmin(expr_score, 20) / 20,
+#     cadd_component = if (has_cadd)
+#       pmin(replace_na(cadd_phred, 0) / 40, 1) else 0,
+#     regulome_component = if (has_breast_score)
+#       coalesce(breast_score, regulome_probability, 0)
+#     else if (has_regulome)
+#       pmin(replace_na(1 - regulome_rank / 15, 0), 1)
+#     else 0,
+#     gwas_component = if (has_gwas)
+#       as.numeric(replace_na(in_breast_gwas, FALSE)) else 0,
+#     functional_priority_score =
+#       0.40 * expr_component +
+#       0.25 * cadd_component +
+#       0.20 * regulome_component +
+#       0.15 * gwas_component
+#   )
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# B.6  Build prioritized GRanges for GREAT
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# ── What this section does ──────────────────────────────────────────────────
+# Builds three sets of GRanges per celltype × mark:
+#   (a) "all":           baseline (all spaas, same as Workflow A)
+#   (b) "expr_linked":   Tier 1 + Tier 2 (expression-associated)
+#   (c) "high_priority": Tier 1 + Tier 2 AND (CADD >= 10 OR high_regulome)
+#
+# This enables a direct comparison of GREAT enrichment specificity as the
+# variant set is progressively sharpened.
+#
+# ── Relevant theory ─────────────────────────────────────────────────────────
+# The hypothesis is that filtering to variants with expression consequences
+# removes "passenger" hBTLs (variants that co-occur with histone peaks
+# due to LD or stochastic co-occurrence but do not causally influence
+# chromatin state or transcription). Removing passengers should increase
+# the proportion of enriched terms that match the query celltype's
+# known biology — i.e., the signal-to-noise ratio improves.
+#
+# The "high_priority" tier adds a second independent evidence layer:
+# the variant must also sit at a position with evidence of functional
+# importance from CADD (sequence constraint) or RegulomeDB (regulatory
+# annotation). This is a conjunctive (AND) filter, which can substantially
+# reduce sample size but should produce a much cleaner enrichment profile.
+#
+# ── Expected structure ──────────────────────────────────────────────────────
+# Three named lists of GRanges (gr_all, gr_expr, gr_high), each with
+# up to 12 elements (4 celltypes × 3 marks). Some combos may be dropped
+# from gr_expr and gr_high due to the 20-region minimum.
+#
+# all_region_counts: a tibble with columns filter_set, combo, n_regions.
+#
+# > all_region_counts %>% pivot_wider(names_from = filter_set, values_from = n_regions)
+# # A tibble: 12 × 4
+#    combo            all expr_linked high_priority
+#    <chr>          <int>       <int>         <int>
+#  1 H3K27ac_BC      8472        1033           412
+#  2 H3K27ac_LC      6739         821           298
+#  ...
+# ────────────────────────────────────────────────────────────────────────────
+
+min_regions <- 20
+
+build_gr_list <- function(tbl) {
+  expand_grid(celltype = celltypes, mark = enhancer_marks) %>%
+    mutate(combo = paste0(mark, "_", celltype)) %>%
+    {set_names(.$combo, .$combo)} %>%
+    map(function(combo_name) {
+      parts <- str_split_1(combo_name, "_")
+      this_mark <- parts[1]
+      this_ct <- parts[2]
+
+      tbl %>%
+        filter(mark == this_mark, celltype == this_ct) %>%
+        makeGRangesFromDataFrame(keep.extra.columns = FALSE) %>%
+        GenomicRanges::reduce()
+    }) %>%
+    keep(function(gr) length(gr) >= min_regions)
+}
+
+gr_all <- build_gr_list(enhancer_tbl)
+
+gr_expr <-
+  enhancer_tbl %>%
+  filter(expr_tier %in% c("Tier 1: expression-linked", "Tier 2: suggestive")) %>%
+  build_gr_list()
+
+high_priority_tbl <-
+  enhancer_tbl %>%
+  filter(expr_tier %in% c("Tier 1: expression-linked", "Tier 2: suggestive"))
+
+if (has_cadd && has_regulome) {
+  high_priority_tbl <-
+    high_priority_tbl %>%
+    filter(cadd_phred >= 10 | high_regulome == TRUE)
+} else if (has_cadd) {
+  high_priority_tbl <-
+    high_priority_tbl %>%
+    filter(cadd_phred >= 10)
+} else if (has_regulome) {
+  high_priority_tbl <-
+    high_priority_tbl %>%
+    filter(high_regulome == TRUE)
+}
+
+gr_high <- build_gr_list(high_priority_tbl)
+
+count_report <- function(gr_list, label) {
+  imap(gr_list, function(gr, nm) {
+    tibble(filter_set = label, combo = nm, n_regions = length(gr))
+  }) %>%
+    list_rbind()
+}
+
+all_region_counts <-
+  bind_rows(
+    count_report(gr_all, "all"),
+    count_report(gr_expr, "expr_linked"),
+    count_report(gr_high, "high_priority")
+  )
+
+message("\nRegion counts by prioritization tier:")
+print(all_region_counts %>% pivot_wider(names_from = filter_set, values_from = n_regions))
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# B.7  Run GREAT on all three sets
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# ── What this section does ──────────────────────────────────────────────────
+# Runs the same local GREAT analysis as Workflow A §3, but now for each
+# of the three prioritization sets (all, expr_linked, high_priority) and
+# for GO:BP + MSigDB Hallmark collections.
+#
+# ── Relevant theory ─────────────────────────────────────────────────────────
+# Same as A.3. The key difference is that we are now comparing enrichment
+# results across progressively filtered input sets. If filtering improves
+# signal, we expect:
+#   - Higher self-celltype term proportions in the filtered sets
+#   - Higher fold enrichments for self-matching terms
+#   - Possibly fewer total significant terms (smaller input = less power)
+#     but a higher fraction of them being "on target"
+#
+# ── Expected structure ──────────────────────────────────────────────────────
+# great_all, great_expr, great_high: each has the same nested list
+# structure as great_results in A.3, with Level 1 = gene set collection,
+# Level 2 = combo name, Level 2 value = enrichment tibble.
+# ────────────────────────────────────────────────────────────────────────────
+
+run_great_on_set <- function(gr_list, set_label) {
+  message("\n-- Running GREAT for set: ", set_label, " --")
+
+  gene_set_collections_b <- c("GO:BP", "MSigDB:H")
+
+  set_names(gene_set_collections_b) %>%
+    map(function(gs_collection) {
+      message("  Gene set: ", gs_collection)
+      imap(gr_list, function(gr, combo_name) {
+        if (length(gr) < 20) return(NULL)
+        message("    -> ", combo_name, " (", length(gr), " regions)")
+        res <-
+          tryCatch(
+            great(gr, gs_collection, "TxDb.Hsapiens.UCSC.hg38.knownGene",
+                  min_gene_set_size = 5),
+            error = function(e) { warning(e$message); NULL }
+          )
+        if (is.null(res)) return(NULL)
+        tryCatch(getEnrichmentTable(res, min_region_hits = 2),
+                 error = function(e) NULL)
+      }) %>% compact()
+    })
+}
+
+great_all_b <- run_great_on_set(gr_all, "all")
+great_expr_b <- run_great_on_set(gr_expr, "expr_linked")
+great_high_b <- run_great_on_set(gr_high, "high_priority")
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# B.8  Assemble and annotate unified results
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# ── What this section does ──────────────────────────────────────────────────
+# Same assembly logic as A.4, but now applied to three GREAT result sets
+# and with an additional filter_set column. Also annotates terms with
+# keyword matches (as in A.5) and adds a matches_self indicator for
+# direct self-celltype matching.
+#
+# ── Expected structure ──────────────────────────────────────────────────────
+# all_enrichments_combined: tibble with all columns from A.4 plus
+#   filter_set (chr): "all", "expr_linked", or "high_priority"
+#   matches_self (lgl): TRUE if the term matches the query celltype's
+#   keyword set.
+#
+# > all_enrichments_combined %>% count(filter_set)
+# # A tibble: 3 × 2
+#   filter_set         n
+#   <chr>          <int>
+# 1 all            84231
+# 2 expr_linked    42118
+# 3 high_priority  18903
+# ────────────────────────────────────────────────────────────────────────────
+
+assemble_results <- function(great_output, set_label) {
+  imap(great_output, function(combo_list, gs_collection) {
+    imap(combo_list, function(tbl, combo_name) {
+      if (is.null(tbl) || nrow(tbl) == 0) return(NULL)
+      parts <- str_split_1(combo_name, "_")
+      tbl %>%
+        as_tibble() %>%
+        mutate(
+          mark = parts[1], celltype = parts[2],
+          combo = combo_name, gene_set_collection = gs_collection,
+          filter_set = set_label
+        )
+    }) %>% compact() %>% list_rbind()
+  }) %>% list_rbind()
+}
+
+all_enrichments_combined <-
+  bind_rows(
+    assemble_results(great_all_b, "all"),
+    assemble_results(great_expr_b, "expr_linked"),
+    assemble_results(great_high_b, "high_priority")
+  )
+
+all_enrichments_combined <-
+  all_enrichments_combined %>%
+  mutate(
+    id_clean = tolower(str_remove(id, "^GO:\\d+\\s*")),
+    matches_BC = str_detect(id_clean, celltype_regex_lookup$combined_regex[celltype_regex_lookup$celltype == "BC"]),
+    matches_LP = str_detect(id_clean, celltype_regex_lookup$combined_regex[celltype_regex_lookup$celltype == "LP"]),
+    matches_LC = str_detect(id_clean, celltype_regex_lookup$combined_regex[celltype_regex_lookup$celltype == "LC"]),
+    matches_SC = str_detect(id_clean, celltype_regex_lookup$combined_regex[celltype_regex_lookup$celltype == "SC"]),
+    matches_cancer = str_detect(id_clean, cancer_combined_regex),
+    matches_self = case_when(
+      celltype == "BC" ~ matches_BC,
+      celltype == "LP" ~ matches_LP,
+      celltype == "LC" ~ matches_LC,
+      celltype == "SC" ~ matches_SC,
+      TRUE ~ FALSE
+    )
+  )
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# B.9  Compute relative enrichment across filter sets
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# ── What this section does ──────────────────────────────────────────────────
+# Same computation as A.6 but stratified by filter_set. For each combo
+# within each filter set, computes the proportion of significant terms
+# matching self-celltype and cancer keywords, plus the mean fold
+# enrichment of those matching terms.
+#
+# ── Expected structure ──────────────────────────────────────────────────────
+# relative_enrichment_by_filter: tibble with columns filter_set,
+#   gene_set_collection, mark, celltype, n_sig, n_self, n_cancer,
+#   prop_self, prop_cancer, mean_fe_self, mean_fe_cancer.
+#
+# > relative_enrichment_by_filter %>%
+# +   filter(gene_set_collection == "GO:BP") %>%
+# +   select(filter_set, mark, celltype, prop_self, prop_cancer) %>%
+# +   head()
+# # A tibble: 6 × 5
+#   filter_set  mark    celltype prop_self prop_cancer
+#   <fct>       <chr>   <chr>        <dbl>       <dbl>
+# 1 all         H3K27ac BC           0.151      0.0897
+# 2 expr_linked H3K27ac BC           0.198      0.112
+# 3 high_prior… H3K27ac BC           0.243      0.138
+# ...
+# ────────────────────────────────────────────────────────────────────────────
+
+relative_enrichment_by_filter <-
+  all_enrichments_combined %>%
+  filter(p_adjust < sig_threshold) %>%
+  group_by(filter_set, gene_set_collection, mark, celltype) %>%
+  summarize(
+    n_sig = n(),
+    n_self = sum(matches_self, na.rm = TRUE),
+    n_cancer = sum(matches_cancer, na.rm = TRUE),
+    prop_self = n_self / n_sig,
+    prop_cancer = n_cancer / n_sig,
+    mean_fe_self = mean(fold_enrichment[matches_self], na.rm = TRUE),
+    mean_fe_cancer = mean(fold_enrichment[matches_cancer], na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    filter_set = factor(filter_set, levels = c("all", "expr_linked", "high_priority"))
+  )
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# B.10  Visualization: Signal gain from expression-association filtering
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# ── What this section does ──────────────────────────────────────────────────
+# Creates a two-panel composite figure:
+#   Panel A: Self-celltype term proportion across the three filter sets
+#   Panel B: Cancer/pathology term proportion across the three filter sets
+# Both are grouped bar charts faceted by mark, with bars colored by
+# filter stringency (gray → light blue → dark blue for self; gray →
+# light red → dark red for cancer).
+#
+# ── Relevant theory ─────────────────────────────────────────────────────────
+# If the expression-association filter successfully removes noise, we
+# expect:
+#   - prop_self increases from "all" to "expr_linked" to "high_priority"
+#   - prop_cancer may also increase if cancer-relevant regulatory
+#     variants tend to have stronger expression effects (which is
+#     biologically plausible: variants in active enhancers that drive
+#     oncogene expression are more likely to show expression associations)
+#
+# A caveat: the denominator (n_sig) also changes across filter sets.
+# If the filtered set has far fewer total significant terms, the
+# proportions can increase simply because the denominator shrank faster
+# than the numerator. Inspecting n_sig alongside the proportions is
+# important — the fold enrichment comparison in B.11 provides a
+# complementary denominator-independent metric.
+#
+# ── Expected structure ──────────────────────────────────────────────────────
+# Plot: plots/signal_gain_by_prioritization_v1.png
+#   A 2-row patchwork: Panel A (self) / Panel B (cancer).
+# ────────────────────────────────────────────────────────────────────────────
+
+# p_self_gain <-
+#   relative_enrichment_by_filter %>%
+#   filter(gene_set_collection == "GO:BP") %>%
+#   ggplot(aes(x = celltype, y = prop_self, fill = filter_set)) +
+#   geom_col(position = position_dodge(0.8), width = 0.7) +
+#   facet_wrap(~ mark, ncol = 3) +
+#   scale_fill_manual(
+#     values = c("all" = "gray60", "expr_linked" = "#4292C6", "high_priority" = "#08519C"),
+#     labels = c("All cis-hBTLs", "Expression-linked", "High priority"),
+#     name = "Filter set"
+#   ) +
+#   scale_y_continuous(labels = scales::percent_format()) +
+#   labs(
+#     x = "Celltype",
+#     y = "Proportion of significant terms matching\nown celltype's keyword set",
+#     title = "Self celltype term enrichment by prioritization stringency",
+#     subtitle = paste0("GO:BP terms, FDR < ", sig_threshold)
+#   ) +
+#   theme_bw() +
+#   theme(panel.grid = element_blank(), strip.background = element_rect(fill = "gray90"),
+#         legend.position = "bottom")
+# 
+# p_cancer_gain <-
+#   relative_enrichment_by_filter %>%
+#   filter(gene_set_collection == "GO:BP") %>%
+#   ggplot(aes(x = celltype, y = prop_cancer, fill = filter_set)) +
+#   geom_col(position = position_dodge(0.8), width = 0.7) +
+#   facet_wrap(~ mark, ncol = 3) +
+#   scale_fill_manual(
+#     values = c("all" = "gray60", "expr_linked" = "#CB181D", "high_priority" = "#67000D"),
+#     labels = c("All cis-hBTLs", "Expression-linked", "High priority"),
+#     name = "Filter set"
+#   ) +
+#   scale_y_continuous(labels = scales::percent_format()) +
+#   labs(
+#     x = "Celltype",
+#     y = "Proportion of significant terms matching\ncancer/pathology keyword set",
+#     title = "Cancer/pathology term enrichment by prioritization stringency",
+#     subtitle = paste0("GO:BP terms, FDR < ", sig_threshold)
+#   ) +
+#   theme_bw() +
+#   theme(panel.grid = element_blank(), strip.background = element_rect(fill = "gray90"),
+#         legend.position = "bottom")
+# 
+# p_signal_gain <- p_self_gain / p_cancer_gain
+# 
+# ggsave(
+#   "plots/signal_gain_by_prioritization_v1.png",
+#   p_signal_gain, width = 13, height = 12, dpi = 600
+# )
+# message("Saved signal gain plot.")
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# B.11  Visualization: Fold enrichment comparison (self-match terms)
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# ── What this section does ──────────────────────────────────────────────────
+# Creates boxplots of fold enrichment values for self-matching GO:BP terms
+# across the three filter sets. This is a denominator-independent metric:
+# even if fewer terms are significant in the filtered sets, the fold
+# enrichment of the surviving self-matching terms may be higher.
+#
+# ── Relevant theory ─────────────────────────────────────────────────────────
+# Fold enrichment is the effect size of the GREAT binomial test. Higher
+# FE means the input regions are more concentrated in the regulatory
+# domains of a gene set's genes. If filtering to expression-linked
+# variants increases the median FE of self-matching terms, it suggests
+# the filtered variants are more specifically located near celltype-
+# defining genes.
+#
+# ── Expected structure ──────────────────────────────────────────────────────
+# Plot: plots/fold_enrichment_self_terms_by_filter_v1.png
+#   Boxplot grid: rows = celltype, columns = mark.
+# ────────────────────────────────────────────────────────────────────────────
+
+# self_match_terms <-
+#   all_enrichments_combined %>%
+#   filter(p_adjust < sig_threshold, matches_self == TRUE, gene_set_collection == "GO:BP") %>%
+#   mutate(filter_set = factor(filter_set, levels = c("all", "expr_linked", "high_priority")))
+# 
+# if (nrow(self_match_terms) > 0) {
+#   p_fe_boxplot <-
+#     ggplot(self_match_terms, aes(x = filter_set, y = fold_enrichment, fill = filter_set)) +
+#     geom_boxplot(outlier.size = 0.5, alpha = 0.8) +
+#     facet_grid(celltype ~ mark, scales = "free_y") +
+#     scale_fill_manual(
+#       values = c("all" = "gray60", "expr_linked" = "#4292C6", "high_priority" = "#08519C"),
+#       guide = "none"
+#     ) +
+#     labs(
+#       x = "Filter set", y = "Fold enrichment",
+#       title = "Fold enrichment of self celltype-matching GO:BP terms",
+#       subtitle = "Across prioritization stringency levels"
+#     ) +
+#     theme_bw() +
+#     theme(panel.grid = element_blank(), strip.background = element_rect(fill = "gray90"),
+#           axis.text.x = element_text(angle = 30, hjust = 1, size = 7))
+# 
+#   ggsave(
+#     "plots/fold_enrichment_self_terms_by_filter_v1.png",
+#     p_fe_boxplot, width = 12, height = 10, dpi = 600
+#   )
+#   message("Saved fold enrichment boxplot.")
+# }
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# B.12  Visualization: CADD score distributions by expression tier
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# ── What this section does ──────────────────────────────────────────────────
+# If CADD scores are available, creates boxplots comparing CADD PHRED
+# distributions across the three expression tiers, faceted by mark.
+# Dashed reference lines mark the PHRED 10 (top 10%) and 20 (top 1%)
+# thresholds.
+#
+# ── Relevant theory ─────────────────────────────────────────────────────────
+# If expression-linked cis-hBTLs tend to have higher CADD scores, it
+# validates that the expression tier captures genuinely functional (i.e.,
+# evolutionarily constrained and/or functionally predicted) variation
+# rather than random noise. This would be expected if the expression-
+# linked variants sit in conserved regulatory elements where mutations
+# have measurable phenotypic consequences.
+#
+# Note that CADD is trained on fixed vs. de novo variants (a proxy for
+# deleteriousness under purifying selection), while our expression test
+# measures a gain-of-function-like phenotype (variant → histone peak +
+# expression change). The two metrics capture different aspects of
+# "functional" — agreement between them strengthens the case.
+#
+# ── Expected structure ──────────────────────────────────────────────────────
+# Plot: plots/cadd_by_expression_tier_v1.png
+#   Boxplots with 3 boxes per facet (one per tier).
+# ────────────────────────────────────────────────────────────────────────────
+
+# p_cadd_by_tier <-
+#   enhancer_tbl %>%
+#   filter(!is.na(cadd_phred)) %>%
+#   ggplot(aes(x = expr_tier, y = cadd_phred, fill = expr_tier)) +
+#   geom_hline(yintercept = 10, linetype = "dashed", color = "red") +
+#   geom_hline(yintercept = 20, linetype = "dashed", color = "darkred") +
+#   geom_boxplot(outlier.size = 0.3, alpha = 0.8) +
+#   # annotate("text", x = 0.6, y = 10.5, label = "Top 10%",
+#   #          size = 2.5, color = "red", hjust = 0) +
+#   # annotate("text", x = 0.6, y = 20.5, label = "Top 1%",
+#   #          size = 2.5, color = "darkred", hjust = 0) +
+#   facet_wrap(~ mark, ncol = 3) +
+#   scale_fill_manual(
+#     values = c("Tier 1: expression-linked" = "#08519C",
+#                "Tier 2: suggestive" = "#4292C6",
+#                "Tier 3: no expression link" = "gray60"),
+#     guide = "none"
+#   ) +
+#   labs(
+#     x = NULL, y = "CADD PHRED score",
+#     title = "CADD deleteriousness scores by expression-association tier",
+#     subtitle = "Higher CADD = more likely functional"
+#   ) +
+#   theme_bw() +
+#   theme(panel.grid = element_blank(), strip.background = element_rect(fill = "gray90"),
+#         axis.text.x = element_text(angle = 35, hjust = 1, size = 7))
+# 
+# ggsave(
+#   "plots/cadd_by_expression_tier_v1.png",
+#   p_cadd_by_tier, 
+#   width  = 8, 
+#   height = 4, 
+#   dpi = 600
+# )
+# 
+# message("Saved CADD by expression tier plot.")
+
+# # binary expression-association from t-test FDR only
+# enhancer_tbl_v2 <-
+#   enhancer_tbl %>%
+#   mutate(
+#     expr_tier = case_when(
+#       !is.na(t_test_p_val_fdr_adj) & t_test_p_val_fdr_adj < 0.05 ~ "Expression-associated",
+#       TRUE ~ "Not expression-associated"
+#     ),
+#     expr_tier = factor(
+#       expr_tier,
+#       levels = c("Expression-associated",
+#                  "Not expression-associated")
+#     )
+#   )
+# 
+# p_cadd_by_tier <-
+#   enhancer_tbl_v2 %>%
+#   filter(!is.na(cadd_phred)) %>%
+#   ggplot(aes(x = expr_tier, y = cadd_phred, fill = expr_tier)) +
+#   geom_hline(yintercept = 10, linetype = "dashed", color = "red") +
+#   geom_hline(yintercept = 20, linetype = "dashed", color = "darkred") +
+#   geom_boxplot(outlier.size = 0.3, alpha = 0.8) +
+#   facet_wrap(~ mark, ncol = 3) +
+#   scale_fill_manual(
+#     values = c("Expression-associated"     = "#08519C",
+#                "Not expression-associated" = "gray60"),
+#     guide = "none"
+#   ) +
+#   labs(
+#     x        = NULL,
+#     y        = "CADD PHRED score",
+#     title    = "CADD deleteriousness scores by expression-association status",
+#     subtitle = "Expression association defined by Welch's t-test BH-adjusted FDR < 0.05.\nHigher CADD = more likely functional"
+#   ) +
+#   theme_bw() +
+#   theme(
+#     panel.grid       = element_blank(),
+#     strip.background = element_rect(fill = "gray90"),
+#     axis.text.x      = element_text(angle = 35, hjust = 1, size = 7)
+#   )
+# 
+# ggsave(
+#   "plots/cadd_by_expression_tier_v2.png",
+#   p_cadd_by_tier,
+#   width  = 8,
+#   height = 4,
+#   dpi    = 600
+# )
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# B.13  Summary table output
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# ── What this section does ──────────────────────────────────────────────────
+# Writes three summary tables for downstream use and reporting.
+#
+# ── Expected structure ──────────────────────────────────────────────────────
+# enrichment_summary_by_filter_set.csv: per-combo summary across filter
+#   sets (n_sig_terms, n_self_match, n_cancer_match, median_FE, best_FDR).
+#
+# top_expression_linked_cancer_terms.csv: the 50 most significant cancer/
+#   pathology terms from the expression-linked filter set.
+#
+# variant_functional_annotation_summary.csv: variant-level annotation
+#   table with expression tier, CADD, RegulomeDB, GWAS, and composite
+#   priority score.
+# ────────────────────────────────────────────────────────────────────────────
+
+combo_summary <-
+  all_enrichments_combined %>%
+  filter(p_adjust < sig_threshold) %>%
+  group_by(filter_set, gene_set_collection, mark, celltype) %>%
+  summarize(
+    n_sig_terms = n(),
+    n_self_match = sum(matches_self, na.rm = TRUE),
+    n_cancer_match = sum(matches_cancer, na.rm = TRUE),
+    median_fold_enrichment = median(fold_enrichment, na.rm = TRUE),
+    best_fdr = min(p_adjust, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+write_csv(combo_summary, "enrichment_summary_by_filter_set.csv")
+
+top_expr_cancer <-
+  all_enrichments_combined %>%
+  filter(filter_set == "expr_linked", matches_cancer == TRUE, p_adjust < sig_threshold) %>%
+  arrange(p_adjust) %>%
+  select(gene_set_collection, mark, celltype, id, fold_enrichment, p_adjust, observed_region_hits) %>%
+  head(50)
+
+write_csv(top_expr_cancer, "top_expression_linked_cancer_terms.csv")
+
+variant_summary <-
+  enhancer_tbl %>%
+  select(
+    seqnames, start, end, rs, mark, celltype,
+    expr_tier, expr_score,
+    any_of(c("cadd_phred", "regulome_ranking", "regulome_rank",
+             "breast_score", "mammary_score",
+             "high_regulome", "in_breast_gwas")),
+    functional_priority_score
+  )
+
+write_csv(variant_summary, "variant_functional_annotation_summary.csv")
+
+message("\n══════════════════════════════════════════════════════════════")
+message("WORKFLOW B complete. All outputs saved.")
+message("══════════════════════════════════════════════════════════════")
+
+```
+
+# ENRICHMENT OF CIS-hBTLS within Enhancer segments
+```{r}
+# celltype-specific enhancer overlap test
+# tests whether cis-hBTLs from cell type X preferentially overlap with
+# enhancers that are stably called in cell type X but absent in the other 3
+const_enhancer_states <- c("EnhA1", "EnhA2", "EnhG1", "EnhG2", "EnhWk", "EnhBiv")
+const_celltypes       <- c("BC", "LP", "LC", "SC")
+const_hg38_effective_bp <- 2.9e9  # non-N hg38 size, adjust to your usual constant
+
+# ─── 1. parse list names to (individual, celltype) and extract enhancer-only ranges ─
+segments_meta_tbl <-
+  tibble(list_name = names(segments_gr_labeled)) %>%
+  separate(
+    list_name,
+    into  = c("individual", "celltype"),
+    sep   = "__",
+    remove = FALSE
+  ) %>%
+  mutate(individual = str_remove(individual, "^Individual_"))
+
+# enhancer-only GRanges per (individual, celltype), reduced to merged enhancer territory
+enhancer_per_sample <-
+  map(segments_meta_tbl$list_name, function(nm) {
+    segments_gr_labeled[[nm]] %>%
+      filter(state %in% const_enhancer_states) %>%
+      GenomicRanges::reduce()
+  }) %>%
+  set_names(segments_meta_tbl$list_name)
+
+
+# ─── 2. build per-celltype "stable enhancer" sets via disjoin-and-tabulate ─────
+# for each cell type, count the number of individuals calling an enhancer state
+# at each atomic interval, classify, and retain only stable (>75% of individuals)
+
+stable_enhancer_per_celltype <-
+  map(const_celltypes, function(ct) {
+    sample_names_this_ct <-
+      segments_meta_tbl %>%
+      filter(celltype == ct) %>%
+      pull(list_name)
+
+    n_individuals_this_ct <- length(sample_names_this_ct)
+
+    pooled_gr <-
+      do.call(c, unname(enhancer_per_sample[sample_names_this_ct]))
+
+    atomic_gr <- GenomicRanges::disjoin(pooled_gr)
+
+    # one logical vector per individual: does each atomic interval overlap
+    # this individual's enhancer set?
+    overlap_mat <-
+      map(sample_names_this_ct, function(nm) {
+        countOverlaps(atomic_gr, enhancer_per_sample[[nm]]) > 0
+      }) %>%
+      do.call(cbind, .)
+
+    overlap_counts <- rowSums(overlap_mat)
+
+    mcols(atomic_gr)$n_individuals <- overlap_counts
+    mcols(atomic_gr)$enhancer_prop <- overlap_counts / n_individuals_this_ct
+
+    atomic_gr %>%
+      filter(enhancer_prop > 0.75) %>%
+      GenomicRanges::reduce()
+  }) %>%
+  set_names(const_celltypes)
+
+
+# ─── 3. derive "stable AND unique to this celltype" enhancer sets ──────────────
+# a stable enhancer in cell type X is "unique" if its territory does not overlap
+# the stable-enhancer territory of any of the other 3 cell types
+
+celltype_specific_stable_enhancers <-
+  map(const_celltypes, function(ct) {
+    other_cts <- setdiff(const_celltypes, ct)
+    other_pooled <-
+      do.call(c, unname(stable_enhancer_per_celltype[other_cts])) %>%
+      GenomicRanges::reduce()
+
+    stable_enhancer_per_celltype[[ct]] %>%
+      filter_by_non_overlaps(other_pooled)
+  }) %>%
+  set_names(const_celltypes)
+
+
+# ─── 4. test cis-hBTL overlap with each celltype's specific stable enhancers ───
+test_specific_overlap <-
+  function(cishbtl_celltype, enhancer_celltype) {
+    cis_gr <-
+      consensus.all.spaas.rpkm.bed %>%
+      filter(
+        mark %in% c("H3K27ac", "H3K4me1", "H3K4me3"),
+        celltype == cishbtl_celltype,
+        spaa == TRUE
+      )
+
+    target_enh_gr <- celltype_specific_stable_enhancers[[enhancer_celltype]]
+
+    n_overlap <- length(IRanges::subsetByOverlaps(cis_gr, target_enh_gr))
+    n_total   <- length(cis_gr)
+
+    genome_cov <-
+      sum(width(target_enh_gr)) / const_hg38_effective_bp
+
+    expected <- n_total * genome_cov
+
+    test_result <-
+      binom.test(
+        n_overlap,
+        n_total,
+        p = genome_cov,
+        alternative = "greater"
+      )
+
+    tibble(
+      cishbtl_celltype  = cishbtl_celltype,
+      enhancer_celltype = enhancer_celltype,
+      n_overlap         = n_overlap,
+      n_total           = n_total,
+      expected          = expected,
+      fold_enrichment   = n_overlap / expected,
+      p_value           = test_result$p.value
+    )
+  }
+
+overlap_test_results <-
+  expand_grid(
+    cishbtl_celltype  = const_celltypes,
+    enhancer_celltype = const_celltypes
+  ) %>%
+  pmap(test_specific_overlap) %>%
+  list_rbind() %>%
+  mutate(
+    p_adj       = p.adjust(p_value, method = "BH"),
+    is_diagonal = cishbtl_celltype == enhancer_celltype
+  )
+
+
+# ─── 5. visualize as a 4 × 4 fold-enrichment heatmap ──────────────────────────
+# ── p_overlap: log2(fold_enrichment) fill ─────────────────────────────────────
+
+p_overlap <-
+  overlap_test_results %>%
+  mutate(enhancer_celltype = enhancer_celltype %>% factor(vector_celltypes),
+         cishbtl_celltype  = cishbtl_celltype  %>% factor(vector_celltypes),
+         log2_fe = log2(fold_enrichment)) %>%
+  ggplot(aes(x = enhancer_celltype, y = cishbtl_celltype, fill = log2_fe)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = sprintf("%.2f", log2_fe)), size = 3) +
+  scale_fill_distiller(
+    palette   = "RdBu",
+    direction = -1,
+    na.value  = "white",
+    name      = "log\u2082 fold\nenrichment",
+    limits    = function(x) c(-1, 1) * max(abs(x), na.rm = TRUE)
+  ) +
+  scale_x_discrete(expand = c(0, 0)) +
+  scale_y_discrete(expand = c(0, 0)) +
+  labs(
+    x        = "cell type-specific stable enhancer set",
+    y        = "cis-hBTL source cell type",
+    title    = "cis-hBTL overlap with cell-type-specific stable enhancers",
+    subtitle = "Diagonal = same cell type. log\u2082 fold enrichment over genome-wide expectation."
+  ) +
+  theme_bw() +
+  theme(
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank()
+  )
+
+ggsave(
+  "plots/cishbtl_celltype_specific_enhancer_overlap_v2.png",
+  p_overlap,
+  width  = 7 * 0.75, 
+  height = 6 * 0.75, 
+  dpi    = 600
+)
+
+
+diagonal_vs_offdiagonal_tests <-
+  overlap_test_results %>%
+  group_by(cishbtl_celltype) %>%
+  summarize(
+    diag_overlap     = sum(n_overlap[is_diagonal]),
+    diag_total       = sum(n_total[is_diagonal]),
+    offdiag_overlap  = sum(n_overlap[!is_diagonal]),
+    offdiag_total    = sum(n_total[!is_diagonal]),
+    .groups          = "drop"
+  ) %>%
+  rowwise() %>%
+  mutate(
+    fisher_test = list(
+      fisher.test(
+        matrix(
+          c(diag_overlap,
+            diag_total - diag_overlap,
+            offdiag_overlap,
+            offdiag_total - offdiag_overlap),
+          nrow = 2
+        ),
+        alternative = "greater"
+      )
+    ),
+    odds_ratio = fisher_test$estimate,
+    p_value    = fisher_test$p.value
+  ) %>%
+  ungroup() %>%
+  mutate(p_adj = p.adjust(p_value, method = "BH")) %>%
+  select(-fisher_test)
+
+
+```
+
+# ENRICHMENT OF CIS-hBTLS across enhancer stability bands, no exclusivity
+```{r}
+# ══════════════════════════════════════════════════════════════════════════════
+# cis-hBTL enrichment in each cell type's enhancer territory, stratified by
+# cross-individual stability, WITHOUT subtracting the other cell types
+# ══════════════════════════════════════════════════════════════════════════════
+#
+# Same four stability bands as the section above, but the target set for cell
+# type Y at band B is simply Y's atomic intervals whose enhancer_prop falls in B.
+# No filter_by_non_overlaps step, so no comparator and no specificity switch.
+#
+# Consequence worth holding onto while reading the heatmaps: the four bands of a
+# given cell type partition that cell type's ENTIRE enhancer territory, so the
+# four panels decompose one quantity and genome_frac sums back to total enhancer
+# coverage per cell type (checked in band_coverage_partition_check below). The
+# exclusive version had no such property.
+#
+# Second consequence: breast epithelial cell types share most of their stable
+# enhancer landscape, so at prop_075_100 all sixteen cells will be enriched and
+# the dynamic range will be small. The diagonal excess over the off-diagonal is
+# now marginal cell-type specificity on top of a shared landscape, which is a
+# more conservative quantity than the exclusive version's diagonal.
+#
+# Inherited from the sections above and NOT redefined here:
+#   const_celltypes, const_hg38_effective_bp, const_stability_bands,
+#   atomic_enhancer_per_celltype, cishbtl_gr_per_celltype,
+#   test_specific_overlap_band  (the name is a leftover; the function only takes
+#   a named list of target GRanges and is agnostic to how they were built)
+
+# ─── 0. fill scale switch ─────────────────────────────────────────────────────
+# TRUE  - symmetric log2 limits computed once over all 64 cells, so the four
+#         panels sit on one scale and can be compared directly. Defensible here
+#         because the bands partition the same territory.
+# FALSE - per-panel limits, as in the exclusive version. Use this if the shared
+#         range compresses every panel into one shade.
+const_shared_fill_limits <- TRUE
+
+# ─── 1. per-band enhancer sets, one per cell type, no exclusion ───────────────
+# reduce() merges adjacent atomic intervals inside the band; total bp is unchanged
+# because atomic intervals are disjoint, so genome_cov is unaffected by it.
+#
+# Form: named list of 4 bands, each a named list of 4 GRanges.
+build_band_enhancers_nonexcl <-
+  function(band_lower, band_upper) {
+    map(atomic_enhancer_per_celltype, function(gr) {
+      gr %>%
+        filter(enhancer_prop >  band_lower,
+               enhancer_prop <= band_upper) %>%
+        GenomicRanges::reduce()
+    })
+  }
+
+band_enhancer_sets_nonexcl <-
+  const_stability_bands %>%
+  select(band_lower, band_upper) %>%
+  pmap(build_band_enhancers_nonexcl) %>%
+  set_names(const_stability_bands$band_id)
+
+# territory tested by each panel
+# Form: 16 x 5 tibble.
+band_enhancer_set_summary_nonexcl <-
+  imap(band_enhancer_sets_nonexcl, function(band_enhancer_list, this_band_id) {
+    imap(band_enhancer_list, function(gr, ct) {
+      tibble(
+        band_id     = this_band_id,
+        celltype    = ct,
+        n_ranges    = length(gr),
+        total_mb    = sum(width(gr)) / 1e6,
+        genome_frac = sum(width(gr)) / const_hg38_effective_bp
+      )
+    }) %>%
+      list_rbind()
+  }) %>%
+  list_rbind()
+
+print(band_enhancer_set_summary_nonexcl, n = Inf)
+
+# partition check: summing the four bands must recover each cell type's full
+# enhancer territory, because every atomic interval has enhancer_prop > 0 and the
+# bands are contiguous and exhaustive over (0, 1]. Any shortfall means an atomic
+# interval fell through the band boundaries.
+# Form: 4 x 4 tibble; banded_mb and total_mb should agree to rounding.
+band_coverage_partition_check <-
+  band_enhancer_set_summary_nonexcl %>%
+  group_by(celltype) %>%
+  summarize(banded_mb = sum(total_mb), .groups = "drop") %>%
+  left_join(
+    imap(atomic_enhancer_per_celltype, function(gr, ct) {
+      tibble(celltype = ct, total_mb = sum(width(gr)) / 1e6)
+    }) %>%
+      list_rbind(),
+    by = "celltype"
+  ) %>%
+  mutate(difference_mb = banded_mb - total_mb)
+
+print(band_coverage_partition_check)
+
+if (any(abs(band_coverage_partition_check$difference_mb) > 1e-6)) {
+  stop("Stability bands do not partition the enhancer territory; check the band boundaries.")
+}
+
+# ─── 2. overlap tests ─────────────────────────────────────────────────────────
+# master results table: 4 bands x 16 cell type combinations = 64 rows.
+# BH within band, matching the adjustment used in the sections above.
+# log2_fe is computed here rather than in the plot function so the shared fill
+# limits below can be read off a single column.
+band_overlap_test_results_nonexcl <-
+  imap(band_enhancer_sets_nonexcl, function(band_enhancer_list, this_band_id) {
+    expand_grid(
+      cishbtl_celltype  = const_celltypes,
+      enhancer_celltype = const_celltypes
+    ) %>%
+      pmap(function(cishbtl_celltype, enhancer_celltype) {
+        test_specific_overlap_band(cishbtl_celltype, enhancer_celltype, band_enhancer_list)
+      }) %>%
+      list_rbind() %>%
+      mutate(band_id = this_band_id, .before = 1)
+  }) %>%
+  list_rbind() %>%
+  group_by(band_id) %>%
+  mutate(p_adj = p.adjust(p_value, method = "BH")) %>%
+  ungroup() %>%
+  mutate(
+    is_diagonal = cishbtl_celltype == enhancer_celltype,
+    band_id     = factor(band_id, levels = const_stability_bands$band_id),
+    # log2(0) is -Inf and would break both the tile labels and the symmetric fill
+    # limits, so zero-overlap cells are carried as NA and drawn white
+    log2_fe     = if_else(n_overlap > 0, log2(fold_enrichment), NA_real_)
+  )
+
+print(band_overlap_test_results_nonexcl, n = Inf)
+
+# ─── 3. one 4 x 4 fold-enrichment heatmap per band ────────────────────────────
+# resolved once, outside the plot function, so every panel gets the same object
+fill_limits_nonexcl <-
+  if (const_shared_fill_limits) {
+    c(-1, 1) * max(abs(band_overlap_test_results_nonexcl$log2_fe), na.rm = TRUE)
+  } else {
+    function(x) c(-1, 1) * max(abs(x), na.rm = TRUE)
+  }
+
+plot_band_overlap_nonexcl <-
+  function(band_id, band_label) {
+    plot_tbl <-
+      band_overlap_test_results_nonexcl %>%
+      # .env$ is required here: band_id is both a column of the results table and
+      # an argument of this function
+      filter(band_id == .env$band_id) %>%
+      mutate(
+        enhancer_celltype = enhancer_celltype %>% factor(vector_celltypes),
+        cishbtl_celltype  = cishbtl_celltype  %>% factor(vector_celltypes)
+      )
+
+    ggplot(plot_tbl, aes(x = enhancer_celltype, y = cishbtl_celltype, fill = log2_fe)) +
+      geom_tile(color = "white") +
+      geom_text(
+        aes(label = if_else(is.na(log2_fe), "n = 0", sprintf("%.2f", log2_fe))),
+        size = 3
+      ) +
+      scale_fill_distiller(
+        palette   = "RdBu",
+        direction = -1,
+        na.value  = "white",
+        name      = "log\u2082 fold\nenrichment",
+        limits    = fill_limits_nonexcl
+      ) +
+      scale_x_discrete(expand = c(0, 0)) +
+      scale_y_discrete(expand = c(0, 0)) +
+      labs(
+        x        = "cell type enhancer set (no exclusivity)",
+        y        = "cis-hBTL source cell type",
+        title    = str_c("cis-hBTL overlap with cell type enhancers, ", band_label),
+        subtitle = str_c(
+          "Enhancer called in ", band_label, " of that cell type's individuals; ",
+          "shared territory retained.\n",
+          "Diagonal = same cell type. log\u2082 fold enrichment over genome-wide expectation."
+        )
+      ) +
+      theme_bw() +
+      theme(
+        panel.grid.major = element_blank(),
+        panel.grid.minor = element_blank()
+      )
+  }
+
+band_overlap_plots_nonexcl <-
+  const_stability_bands %>%
+  select(band_id, band_label) %>%
+  pmap(plot_band_overlap_nonexcl) %>%
+  set_names(const_stability_bands$band_id)
+
+iwalk(band_overlap_plots_nonexcl, function(p, this_band_id) {
+  ggsave(
+    str_c("plots/cishbtl_celltype_enhancer_overlap_nonexclusive_", this_band_id, "_v1.png"),
+    p,
+    width  = 7 * 0.75,
+    height = 6 * 0.75,
+    units  = "in",
+    dpi    = 600
+  )
+})
+
+# ─── 4. diagonal vs off-diagonal contrast, per band ───────────────────────────
+# With shared territory retained, the off-diagonal is no longer "wrong cell type"
+# but "shared enhancer landscape", so this odds ratio reads as the marginal
+# cell-type specificity of the cis-hBTLs rather than as specificity outright.
+band_diagonal_vs_offdiagonal_tests_nonexcl <-
+  band_overlap_test_results_nonexcl %>%
+  group_by(band_id, cishbtl_celltype) %>%
+  summarize(
+    diag_overlap    = sum(n_overlap[is_diagonal]),
+    diag_total      = sum(n_total[is_diagonal]),
+    offdiag_overlap = sum(n_overlap[!is_diagonal]),
+    offdiag_total   = sum(n_total[!is_diagonal]),
+    .groups         = "drop"
+  ) %>%
+  rowwise() %>%
+  mutate(
+    # a 2x2 table with no overlaps at all has no defined odds ratio; those rows
+    # return NULL and become NA
+    fisher_test = list(
+      if (diag_overlap + offdiag_overlap == 0) {
+        NULL
+      } else {
+        fisher.test(
+          matrix(
+            c(diag_overlap,
+              diag_total - diag_overlap,
+              offdiag_overlap,
+              offdiag_total - offdiag_overlap),
+            nrow = 2
+          ),
+          alternative = "greater"
+        )
+      }
+    ),
+    odds_ratio = if (is.null(fisher_test)) NA_real_ else unname(fisher_test$estimate),
+    p_value    = if (is.null(fisher_test)) NA_real_ else fisher_test$p.value
+  ) %>%
+  ungroup() %>%
+  group_by(band_id) %>%
+  mutate(p_adj = p.adjust(p_value, method = "BH")) %>%
+  ungroup() %>%
+  select(-fisher_test)
+
+print(band_diagonal_vs_offdiagonal_tests_nonexcl, n = Inf)
+
+```

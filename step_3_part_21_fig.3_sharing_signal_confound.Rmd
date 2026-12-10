@@ -1,0 +1,596 @@
+---
+title: "Is the sharing gradient signal strength, or biology?"
+output:
+  html_document:
+    self_contained: false
+knit: (function(input, ...) rmarkdown::render(input, output_dir = tempdir()))
+---
+
+Free-standing. Depends only on `00_setup.R` and `seg_gr_ct_anno_comb`. Run from the
+project root, i.e. the directory containing `00_setup.R`, `objects/`, `plots/` and
+`output/`.
+
+**The question.** Enhancer territory called consistently across individuals within a
+cell type is more often shared with the other cell types than variable territory is.
+Two accounts predict that equally well. Under the *detection* account, consistently
+called territory is simply more strongly marked, and strongly marked loci are less
+likely to be missed anywhere; the gradient is then a property of peak calling. Under
+the *biological* account, broadly-used regulatory elements are genuinely more robustly
+deployed, and the gradient is a property of the elements.
+
+The two separate on one question: does the gradient survive when segments are matched
+on marking strength? Section 4 answers it. Sections 5 and 6 provide two independent
+lines of evidence that bear on the same distinction without needing an external signal
+measure.
+
+**Note on the signal measure.** `max_H3K27ac_maxZ` comes from the ENCODE Registry
+annotation, not from the libraries used to call enhancer states here. That restricts
+the analysis to segments overlapping an enhancer-class cCRE — a minority, and a biased
+one — but it also means the signal measure cannot be confounded with this study's own
+detection process, which is what makes the test informative.
+
+**Figures**
+
+| File | Content |
+|---|---|
+| `plots/signal_matched_sharing_v1.png` | private fraction against signal decile, by variability category |
+| `plots/state_composition_by_band_v1.png` | which enhancer states make up each variability category |
+| `plots/shared_vs_private_stable_v1.png` | shared versus private stable territory compared |
+
+**Tables** — written to `output/sharing_mechanism_tables_v1.xlsx`.
+
+| Sheet | Content |
+|---|---|
+| `sharing_by_segment_summary` | private and fully-shared fractions per cell type per category, segment- and bp-weighted |
+| `signal_matched_sharing` | the same within deciles of H3K27ac signal |
+| `sharing_models` | logistic regression coefficients, with and without signal adjustment |
+| `state_composition` | enhancer state composition of each variability category |
+| `shared_vs_private_stable` | stable territory split by sharing, compared on signal, state and promoter proximity |
+
+# 1. Environment, constants, paths
+
+```{r}
+# ─── environment ──────────────────────────────────────────────────────────────
+# 00_setup.R is sourced rather than a minimal package set attached, because
+# keepSeqlevels() and the plyranges verbs used below reach the search path through
+# it; library(GenomicRanges) alone loads GenomeInfoDb as a namespace without
+# attaching it.
+if (!file.exists("00_setup.R")) {
+  stop("Not found: 00_setup.R (working directory is ", getwd(), ")")
+}
+
+suppressWarnings(suppressMessages(suppressPackageStartupMessages(source("00_setup.R"))))
+
+# 00_setup.R ends with plan(multisession, workers = 120). Nothing here uses futures,
+# and seg_gr_ct_anno_comb is large enough that forked workers would each hold a
+# private copy of the parent heap.
+# plan(sequential)
+
+required_from_setup <-
+  c("vector_celltypes", "countOverlaps", "mcols")
+
+missing_from_setup <-
+  required_from_setup[!map_lgl(required_from_setup, function(nm) exists(nm))]
+
+if (length(missing_from_setup) > 0) {
+  stop("00_setup.R did not put these on the search path: ",
+       str_c(missing_from_setup, collapse = ", "))
+}
+
+# ─── constants ────────────────────────────────────────────────────────────────
+const_celltypes   <- c("BC", "LP", "LC", "SC")
+const_band_levels <- c("high", "moderate", "low", "stable")
+
+# the six enhancer states whose per-individual counts are carried on the segments
+const_enhancer_states <- c("EnhA1", "EnhA2", "EnhG1", "EnhG2", "EnhWk", "EnhBiv")
+
+# A focal segment counts as present in another cell type when that cell type's
+# enhancer territory covers at least this fraction of it. Segments are mostly 200 bp
+# so the choice rarely matters, but set it to 0 for "any overlap at all" or raise it
+# to demand near-complete coverage.
+const_min_coverage_frac <- 0.5
+
+# Number of quantile bins used to match on H3K27ac signal in section 4. Ten is a
+# compromise: fine enough that within-bin signal is nearly constant, coarse enough
+# that the sparser variability categories still populate every bin.
+const_n_signal_bins <- 10
+
+# Section 6 defines promoter territory as segments at which more than this proportion
+# of a cell type's individuals call TssA.
+const_tssa_prop_threshold <- 0.5
+
+# ─── paths ────────────────────────────────────────────────────────────────────
+# ASSUMPTION: this path is not stated in any notebook I have seen; the object is
+# expected live in the session. Correct it if it lives elsewhere.
+path_seg_anno <- "objects/seg_gr_ct_anno_comb.RDS"
+dir_plots     <- "plots"
+dir_output    <- "output"
+
+if (!file.exists(path_seg_anno)) {
+  stop("Not found: ", path_seg_anno, " (working directory is ", getwd(), ")")
+}
+
+walk(c(dir_plots, dir_output), function(d) {
+  if (!dir.exists(d)) {
+    stop("Output directory not found: ", d, " (working directory is ", getwd(), ")")
+  }
+})
+
+tables_to_write <- list()
+
+```
+
+# 2. Read and trim
+
+`seg_gr_ct_anno_comb` carries roughly seventy metadata columns over 2 x 10^7 ranges.
+Only sixteen are needed, so it is trimmed before anything else runs.
+
+```{r}
+message("Reading ", path_seg_anno)
+
+seg_gr_ct_anno_comb <- readRDS(path_seg_anno)
+
+celltypes_present <- unique(as.character(mcols(seg_gr_ct_anno_comb)$celltype))
+
+if (!all(const_celltypes %in% celltypes_present)) {
+  stop("Cell types missing: ",
+       str_c(setdiff(const_celltypes, celltypes_present), collapse = ", "))
+}
+
+const_needed_cols <-
+  c("celltype", "enhancer_cat", "enhancer_prop", "enhancer_n", "total_n",
+    const_enhancer_states,
+    "TssA_prop", "overlaps_enh_ccre", "max_H3K27ac_maxZ", "wmean_H3K27ac_maxZ")
+
+missing_cols <- setdiff(const_needed_cols, names(mcols(seg_gr_ct_anno_comb)))
+
+if (length(missing_cols) > 0) {
+  stop("Columns missing from seg_gr_ct_anno_comb: ",
+       str_c(missing_cols, collapse = ", "))
+}
+
+# enhancer segments only, four breast cell types only, sixteen columns only.
+# Form: named list of 4 GRanges, one per cell type, each carrying its own segments
+# with enhancer_cat != "not present".
+message("Trimming to enhancer segments in the four breast cell types")
+
+enhancer_segments_per_celltype <-
+  map(const_celltypes, function(ct) {
+    gr <-
+      seg_gr_ct_anno_comb %>%
+      filter(celltype == ct, enhancer_cat != "not present")
+
+    mcols(gr) <- mcols(gr)[, const_needed_cols]
+
+    message("  ", ct, ": ", length(gr), " enhancer segments")
+
+    gr
+  }) %>%
+  set_names(const_celltypes)
+
+# promoter territory per cell type, for section 6. Extracted before the big object is
+# released because TssA_prop lives on segments outside the enhancer set.
+# Form: named list of 4 GRanges.
+promoter_gr_per_celltype <-
+  map(const_celltypes, function(ct) {
+    seg_gr_ct_anno_comb %>%
+      filter(celltype == ct, TssA_prop > const_tssa_prop_threshold) %>%
+      GenomicRanges::reduce()
+  }) %>%
+  set_names(const_celltypes)
+
+# rm(seg_gr_ct_anno_comb)
+# invisible(gc())
+
+# merged enhancer territory per cell type, the comparator for sharing
+# Form: named list of 4 GRanges.
+all_enhancer_gr_per_celltype <-
+  map(enhancer_segments_per_celltype, function(gr) {
+    GenomicRanges::reduce(gr)
+  })
+
+```
+
+# 3. Label every segment with how many other cell types share it
+
+Sharing is computed per focal segment rather than on a disjoined partition, because the
+signal measure lives on the segments and the two have to be paired.
+
+```{r}
+# Fraction of each query range covered by the subject range set. The subject must be
+# reduced, so that intersect widths for one query can simply be summed.
+# rowsum() rather than tapply() because the query index is an integer key and this
+# runs over millions of hits.
+coverage_fraction <-
+  function(query_gr, subject_gr) {
+    hits <- findOverlaps(query_gr, subject_gr)
+
+    covered <- numeric(length(query_gr))
+
+    if (length(hits) == 0) {
+      return(covered)
+    }
+
+    overlap_width <-
+      width(pintersect(query_gr[queryHits(hits)], subject_gr[subjectHits(hits)]))
+
+    per_query <- rowsum(overlap_width, queryHits(hits))
+
+    covered[as.integer(rownames(per_query))] <- per_query[, 1]
+
+    covered / width(query_gr)
+  }
+
+message("Labelling segments with cross-cell-type sharing")
+
+# one row per enhancer segment in each cell type, carrying its variability category,
+# signal, state counts, and the number of other cell types whose enhancer territory
+# covers it
+# Form: tibble, roughly 10^7 rows.
+segment_sharing_tbl <-
+  imap(enhancer_segments_per_celltype, function(gr, focal_ct) {
+    other_cts <- setdiff(const_celltypes, focal_ct)
+
+    # matrix, nrow = length(gr), ncol = 3
+    covered_mat <-
+      map(other_cts, function(other_ct) {
+        coverage_fraction(gr, all_enhancer_gr_per_celltype[[other_ct]]) >=
+          const_min_coverage_frac
+      }) %>%
+      do.call(cbind, .)
+
+    as_tibble(mcols(gr)) %>%
+      mutate(
+        seg_width        = width(gr),
+        n_other_with_enh = rowSums(covered_mat)
+      )
+  }) %>%
+  list_rbind() %>%
+  mutate(
+    celltype = factor(celltype, levels = const_celltypes),
+    band     = factor(as.character(enhancer_cat), levels = const_band_levels),
+    is_private       = n_other_with_enh == 0,
+    is_fully_shared  = n_other_with_enh == 3
+  )
+
+# baseline, unmatched: this should reproduce the presence-sharing figures from the
+# main analysis to within the difference between segment-level and disjoined
+# accounting. If it does not, the two are not measuring the same thing and the rest of
+# this notebook is not interpretable.
+# Form: 16 x 7 tibble.
+sharing_by_segment_summary <-
+  segment_sharing_tbl %>%
+  group_by(celltype, band) %>%
+  summarize(
+    n_segments          = n(),
+    total_mb            = sum(seg_width) / 1e6,
+    frac_private_segs   = mean(is_private),
+    frac_private_bp     = sum(seg_width[is_private]) / sum(seg_width),
+    frac_shared_all_bp  = sum(seg_width[is_fully_shared]) / sum(seg_width),
+    .groups             = "drop"
+  )
+
+tables_to_write$sharing_by_segment_summary <- sharing_by_segment_summary
+
+# pooled across cell types, bp-weighted — directly comparable to the 33.6 / 25.3 /
+# 21.3 / 14.7 series from the main analysis
+segment_sharing_tbl %>%
+  group_by(band) %>%
+  summarize(
+    frac_private_bp    = sum(seg_width[is_private]) / sum(seg_width),
+    frac_shared_all_bp = sum(seg_width[is_fully_shared]) / sum(seg_width),
+    .groups            = "drop"
+  ) %>%
+  print(n = Inf, width = Inf)
+
+```
+
+# 4. Does the gradient survive matching on signal?
+
+Deciles are computed once across all cell types and categories, so the same decile
+means the same signal everywhere. Only segments overlapping an enhancer cCRE carry a
+Z-score, so the matched comparison runs on that subset.
+
+```{r}
+# Form: tibble, restricted to cCRE-overlapping segments with a signal value.
+signal_tbl <-
+  segment_sharing_tbl %>%
+  filter(overlaps_enh_ccre, !is.na(max_H3K27ac_maxZ)) %>%
+  mutate(signal_decile = ntile(max_H3K27ac_maxZ, const_n_signal_bins))
+
+message("cCRE-overlapping segments retained: ",
+        nrow(signal_tbl), " of ", nrow(segment_sharing_tbl),
+        " (", sprintf("%.1f%%", 100 * nrow(signal_tbl) / nrow(segment_sharing_tbl)), ")")
+
+# how badly the cCRE restriction biases each category — read this before trusting
+# anything below
+signal_tbl %>%
+  count(band, name = "n_ccre_segments") %>%
+  left_join(count(segment_sharing_tbl, band, name = "n_all_segments"), by = "band") %>%
+  mutate(frac_retained = n_ccre_segments / n_all_segments) %>%
+  print(n = Inf, width = Inf)
+
+# THE TEST. Within each decile, is the private fraction still ordered by variability
+# category? If the ordering collapses inside deciles, sharing is a readout of signal
+# strength. If it persists, it is not.
+# Form: 40 x 7 tibble.
+signal_matched_sharing <-
+  signal_tbl %>%
+  group_by(signal_decile, band) %>%
+  summarize(
+    n_segments          = n(),
+    median_signal       = median(max_H3K27ac_maxZ),
+    frac_private_bp     = sum(seg_width[is_private]) / sum(seg_width),
+    frac_shared_all_bp  = sum(seg_width[is_fully_shared]) / sum(seg_width),
+    .groups             = "drop"
+  )
+
+tables_to_write$signal_matched_sharing <- signal_matched_sharing
+
+print(signal_matched_sharing, n = Inf, width = Inf)
+
+# the same question asked as a model rather than a stratification. Two fits: the
+# category effect on its own, and the category effect after adjusting for signal and
+# cell type. If the band coefficients shrink toward zero in the adjusted fit, signal
+# explains the gradient.
+#
+# "stable" is the reference level, so a positive band coefficient means more often
+# private than stable territory of the same signal strength.
+model_tbl <-
+  signal_tbl %>%
+  mutate(band = fct_relevel(band, "stable"))
+
+fit_unadjusted <-
+  glm(is_private ~ band, family = binomial, data = model_tbl)
+
+fit_adjusted <-
+  glm(is_private ~ band + max_H3K27ac_maxZ + celltype,
+      family = binomial, data = model_tbl)
+
+# tidy by hand rather than pulling in broom, since only the coefficient table is needed
+extract_coefs <-
+  function(fit, model_label) {
+    coef_mat <- summary(fit)$coefficients
+
+    tibble(
+      model       = model_label,
+      term        = rownames(coef_mat),
+      estimate    = coef_mat[, "Estimate"],
+      std_error   = coef_mat[, "Std. Error"],
+      odds_ratio  = exp(coef_mat[, "Estimate"]),
+      p_value     = coef_mat[, "Pr(>|z|)"]
+    )
+  }
+
+sharing_models <-
+  bind_rows(
+    extract_coefs(fit_unadjusted, "band only"),
+    extract_coefs(fit_adjusted,   "band + signal + celltype")
+  )
+
+tables_to_write$sharing_models <- sharing_models
+
+print(sharing_models, n = Inf, width = Inf)
+
+p_signal_matched <-
+  signal_matched_sharing %>%
+  ggplot(aes(x = signal_decile, y = 100 * frac_private_bp,
+             colour = band, group = band)) +
+  geom_line() +
+  geom_point(size = 1.6) +
+  scale_x_continuous(breaks = seq_len(const_n_signal_bins)) +
+  scale_colour_viridis_d(end = 0.9, name = "variability\ncategory") +
+  labs(
+    x        = "decile of H3K27ac max Z score (cCRE-overlapping segments)",
+    y        = "% of territory private to one cell type",
+    title    = "Cross-cell-type sharing, matched on marking strength",
+    subtitle = "Separated lines indicate the gradient is not explained by signal strength"
+  ) +
+  theme_bw() +
+  theme(
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank()
+  )
+
+ggsave(file.path(dir_plots, "signal_matched_sharing_v1.png"), p_signal_matched,
+       width = 7.5, height = 4.5, units = "in", dpi = 600)
+
+message("Wrote ", file.path(dir_plots, "signal_matched_sharing_v1.png"))
+
+```
+
+# 5. What states make up each variability category?
+
+Independent of any external signal measure. If variable territory is mostly EnhWk while
+stable territory is mostly EnhA1 and EnhA2, the detection account gains ground without
+needing the cCRE subset — weak-enhancer states are exactly the calls that sit near the
+threshold.
+
+Composition is weighted by both segment width and the number of individuals making each
+call, so it reports the share of enhancer-state calls rather than the share of segments.
+
+```{r}
+# Form: 96 x 5 tibble (4 cell types x 4 categories x 6 states).
+state_composition <-
+  segment_sharing_tbl %>%
+  select(celltype, band, seg_width, all_of(const_enhancer_states), enhancer_n) %>%
+  pivot_longer(
+    all_of(const_enhancer_states),
+    names_to  = "state",
+    values_to = "n_individuals_calling"
+  ) %>%
+  group_by(celltype, band, state) %>%
+  summarize(
+    weighted_calls = sum(seg_width * n_individuals_calling),
+    .groups        = "drop_last"
+  ) %>%
+  mutate(frac_of_calls = weighted_calls / sum(weighted_calls)) %>%
+  ungroup() %>%
+  mutate(state = factor(state, levels = const_enhancer_states))
+
+tables_to_write$state_composition <- state_composition
+
+print(state_composition, n = Inf, width = Inf)
+
+p_state_composition <-
+  state_composition %>%
+  mutate(celltype = factor(celltype, levels = vector_celltypes)) %>%
+  ggplot(aes(x = band, y = 100 * frac_of_calls, fill = state)) +
+  geom_col(width = 0.7) +
+  facet_wrap(~ celltype, nrow = 1) +
+  scale_fill_viridis_d(name = "ChromHMM state") +
+  scale_y_continuous(expand = c(0, 0)) +
+  labs(
+    x        = "inter-individual variability category",
+    y        = "% of enhancer state calls",
+    title    = "Enhancer state composition of each variability category",
+    subtitle = "A variable compartment dominated by EnhWk would favour the detection account"
+  ) +
+  theme_bw() +
+  theme(
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    axis.text.x      = element_text(angle = 35, hjust = 1)
+  )
+
+ggsave(file.path(dir_plots, "state_composition_by_band_v1.png"), p_state_composition,
+       width = 10, height = 3.8, units = "in", dpi = 600)
+
+message("Wrote ", file.path(dir_plots, "state_composition_by_band_v1.png"))
+
+```
+
+# 6. Shared versus private stable territory
+
+Also independent of the signal measure. If the fraction of stable territory shared by
+all four cell types is promoter-adjacent, higher-signal, and dominated by active
+enhancer states, then that fraction is behaving like constitutive regulatory territory
+rather than like a cell type's own enhancer repertoire — which changes what the stable
+compartment should be said to contain.
+
+```{r}
+message("Comparing shared and private stable territory")
+
+# distance from each stable enhancer segment to the nearest promoter territory in the
+# SAME cell type. distanceToNearest returns NA where a cell type has no promoter
+# territory on that seqlevel, which is why the join is by index.
+stable_segments_tbl <-
+  imap(enhancer_segments_per_celltype, function(gr, focal_ct) {
+    stable_gr <- gr[mcols(gr)$enhancer_cat == "stable"]
+
+    dist_hits <- distanceToNearest(stable_gr, promoter_gr_per_celltype[[focal_ct]])
+
+    distance_to_promoter <- rep(NA_integer_, length(stable_gr))
+    distance_to_promoter[queryHits(dist_hits)] <- mcols(dist_hits)$distance
+
+    other_cts <- setdiff(const_celltypes, focal_ct)
+
+    covered_mat <-
+      map(other_cts, function(other_ct) {
+        coverage_fraction(stable_gr, all_enhancer_gr_per_celltype[[other_ct]]) >=
+          const_min_coverage_frac
+      }) %>%
+      do.call(cbind, .)
+
+    as_tibble(mcols(stable_gr)) %>%
+      mutate(
+        seg_width            = width(stable_gr),
+        n_other_with_enh     = rowSums(covered_mat),
+        distance_to_promoter = distance_to_promoter
+      )
+  }) %>%
+  list_rbind() %>%
+  mutate(
+    celltype      = factor(celltype, levels = const_celltypes),
+    sharing_class = case_when(
+      n_other_with_enh == 0 ~ "private",
+      n_other_with_enh == 3 ~ "shared with all three",
+      TRUE                  ~ "shared with one or two"
+    )
+  )
+
+# Form: 12 x 8 tibble.
+shared_vs_private_stable <-
+  stable_segments_tbl %>%
+  group_by(celltype, sharing_class) %>%
+  summarize(
+    n_segments             = n(),
+    total_mb               = sum(seg_width) / 1e6,
+    frac_overlapping_ccre  = mean(overlaps_enh_ccre),
+    median_signal          = median(max_H3K27ac_maxZ, na.rm = TRUE),
+    median_dist_promoter   = median(distance_to_promoter, na.rm = TRUE),
+    frac_calls_enhwk       = sum(seg_width * EnhWk) /
+                             sum(seg_width * (EnhA1 + EnhA2 + EnhG1 + EnhG2 + EnhWk + EnhBiv)),
+    frac_calls_enha        = sum(seg_width * (EnhA1 + EnhA2)) /
+                             sum(seg_width * (EnhA1 + EnhA2 + EnhG1 + EnhG2 + EnhWk + EnhBiv)),
+    .groups                = "drop"
+  )
+
+tables_to_write$shared_vs_private_stable <- shared_vs_private_stable
+
+print(shared_vs_private_stable, n = Inf, width = Inf)
+
+p_shared_vs_private <-
+  shared_vs_private_stable %>%
+  select(celltype, sharing_class, frac_overlapping_ccre, frac_calls_enha, frac_calls_enhwk) %>%
+  pivot_longer(
+    c(frac_overlapping_ccre, frac_calls_enha, frac_calls_enhwk),
+    names_to  = "measure",
+    values_to = "value"
+  ) %>%
+  mutate(
+    celltype = factor(celltype, levels = vector_celltypes),
+    measure  = recode(
+      measure,
+      frac_overlapping_ccre = "overlaps a cCRE",
+      frac_calls_enha       = "EnhA1/EnhA2 share of calls",
+      frac_calls_enhwk      = "EnhWk share of calls"
+    )
+  ) %>%
+  ggplot(aes(x = sharing_class, y = 100 * value, fill = celltype)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.7) +
+  facet_wrap(~ measure, nrow = 1) +
+  scale_fill_viridis_d(end = 0.9, name = "cell type") +
+  scale_y_continuous(expand = c(0, 0)) +
+  labs(
+    x     = "sharing class, stable territory only",
+    y     = "%",
+    title = "Stable enhancer territory split by how widely it is shared"
+  ) +
+  theme_bw() +
+  theme(
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    axis.text.x      = element_text(angle = 35, hjust = 1)
+  )
+
+ggsave(file.path(dir_plots, "shared_vs_private_stable_v1.png"), p_shared_vs_private,
+       width = 10, height = 4, units = "in", dpi = 600)
+
+message("Wrote ", file.path(dir_plots, "shared_vs_private_stable_v1.png"))
+
+```
+
+# 7. Write all tables
+
+```{r}
+out_xlsx <- file.path(dir_output, "sharing_mechanism_tables_v1.xlsx")
+
+if (requireNamespace("openxlsx", quietly = TRUE)) {
+  openxlsx::write.xlsx(tables_to_write, file = out_xlsx, overwrite = TRUE)
+
+  message("Wrote ", out_xlsx, " with sheets: ",
+          str_c(names(tables_to_write), collapse = ", "))
+} else {
+  message("openxlsx not installed; writing CSVs instead.")
+
+  iwalk(tables_to_write, function(tbl, nm) {
+    out_csv <- file.path(dir_output, str_c("sharing_mechanism_", nm, "_v1.csv"))
+    write_csv(tbl, out_csv)
+    message("Wrote ", out_csv)
+  })
+}
+
+message("Done.")
+
+```

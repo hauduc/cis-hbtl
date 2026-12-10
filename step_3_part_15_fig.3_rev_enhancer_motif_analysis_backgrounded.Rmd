@@ -1,0 +1,1620 @@
+---
+title: "Dual-pipeline enhancer TF motif enrichment analysis (Fig. 3d, Fig. S29-S33)"
+output:
+  html_document:
+    self_contained: false
+knit: (function(input, ...) rmarkdown::render(input, output_dir = tempdir()))
+---
+
+# Setup
+```{r}
+suppressWarnings(suppressMessages(suppressPackageStartupMessages(source("00_setup.R"))))
+
+# Constants
+epiatlas_state_levels <-
+  c("EnhA1", "EnhA2", "EnhBiv", "EnhG1", "EnhG2", "EnhWk",
+    "Het", "Quies",
+    "ReprPC", "ReprPCWk",
+    "TssA", "TssBiv", "TssFlnk", "TssFlnkD", "TssFlnkU",
+    "Tx", "TxWk", "ZNF/Rpts")
+
+epiatlas_state_levels_safe <-
+  epiatlas_state_levels %>%
+  str_replace_all("/", ".")
+
+combo_celltypes  <- c(vector_celltypes, "CD4+ T cell", "CD8+ T cell")
+combo_states     <- c("enhancer", epiatlas_state_levels_safe)
+combo_overlaps   <- c("high", "moderate", "low", "stable")
+
+combo_modalities <-
+  expand_grid(combo_celltypes, combo_states) %>%
+  mutate(modality = str_c(combo_celltypes, "_", combo_states)) %>%
+  pull(last_col())
+
+# Thresholds
+score_col      <- "enhancer_prop"
+min_seg_width  <- 200L
+max_seg_width  <- 10000L
+bin_levels     <- c("high", "moderate", "low", "stable")
+extreme_levels <- c("high", "stable")
+padj_thresh    <- 0.05
+log2enr_thresh <- 0.4
+
+# Colors
+ct_colors <-
+  vector_celltype_colors_light %>%
+  c("CD4+ T cell" = "gray40",
+    "CD8+ T cell" = "gray20")
+
+# Helper: defensive worker library loader for future workers
+.worker_libs_monalisa <- function() {
+  suppressWarnings(suppressMessages(suppressPackageStartupMessages({
+    library(monaLisa)
+    library(BSgenome.Hsapiens.UCSC.hg38)
+    library(BiocParallel)
+  })))
+}
+
+.worker_libs_great <- function() {
+  suppressWarnings(suppressMessages(suppressPackageStartupMessages({
+    library(rGREAT)
+  })))
+}
+
+# Load pre-built input objects
+pfm_jaspar             <- readRDS("objects/pfm_jaspar.RDS")
+pwm_jaspar             <- readRDS("objects/pwm_jaspar.RDS")
+binned_list            <- readRDS("objects/binned_list.RDS")
+seqs_ext_list          <- readRDS("objects/seqs_ext_list.RDS")
+
+```
+
+
+# Step 2a: Run monaLisa with two bins (high, stable) against built-in genome background (bg pipeline)
+```{r}
+# # ─── Two-bin monaLisa with built-in genome background, parallelized over cell types ─
+# # Outer loop parallelized via future_walk (one worker per cell type), inner
+# # monaLisa runs SerialParam to avoid nested fork explosion. Each worker writes
+# # its result to disk and exits, so memory is released to the OS per-cell-type
+# # at the worker level rather than relying on R's gc() in a single session.
+# 
+# clear_bp_connections()
+# 
+# # Detect already-completed cell types for crash recovery
+# ct_done_files <- paste0("objects/se_motif_bg_", combo_celltypes, "_v2.RDS")
+# ct_already_done <- combo_celltypes[file.exists(ct_done_files)]
+# ct_to_run       <- setdiff(combo_celltypes, ct_already_done)
+# 
+# if (length(ct_already_done) > 0L) {
+#   message("Skipping completed cell types: ",
+#           paste(ct_already_done, collapse = ", "))
+# }
+# message("Will run cell types: ", paste(ct_to_run, collapse = ", "))
+# 
+# # Save current plan and switch to one-worker-per-cell-type for this loop
+# prev_plan <- future::plan()
+# plan(multisession, workers = min(length(ct_to_run), length(combo_celltypes)))
+# 
+# # Run
+# future_walk(
+#   ct_to_run,
+#   function(ct) {
+#     .worker_libs_monalisa()
+# 
+#     bp <- SerialParam()
+# 
+#     out <-
+#       calcBinnedMotifEnrR(
+#         seqs              = seqs_ext_list[[ct]],
+#         bins              = binned_list[[ct]]$bins_ext,
+#         pwmL              = pwm_jaspar,
+#         background        = "genome",
+#         genome            = BSgenome.Hsapiens.UCSC.hg38,
+#         genome.regions    = NULL,
+#         genome.oversample = 2,
+#         BPPARAM           = bp
+#       )
+# 
+#     saveRDS(out, paste0("objects/se_motif_bg_", ct, "_v2.RDS"))
+# 
+#     invisible(NULL)
+#   },
+#   .options = my_furrr_opts
+# )
+# 
+# # Clear sockets THEN restore previous plan
+# clear_bp_connections()
+# plan(prev_plan)
+# 
+# # Assemble final list from per-cell-type RDS files
+# se_motif_bg_list <-
+#   map(combo_celltypes, function(ct) {
+#     readRDS(paste0("objects/se_motif_bg_", ct, "_v2.RDS"))
+#   }) %>%
+#   set_names(combo_celltypes)
+# 
+# saveRDS(se_motif_bg_list, "objects/se_motif_bg_list_v2.RDS")
+
+se_motif_bg_list <- readRDS("objects/se_motif_bg_list_v2.RDS")
+
+# Sanity check
+stopifnot(setequal(colnames(se_motif_bg_list[[1]]), c("high", "stable")))
+stopifnot(all(c("negLog10P", "negLog10Padj", "log2enr") %in%
+              assayNames(se_motif_bg_list[[1]])))
+
+```
+
+
+# Step 2b: Run monaLisa with four bins against oppositional background (opp pipeline)
+```{r}
+# # ─── Four-bin monaLisa with oppositional background ──────────────────────────
+# # Each motif is tested in each of four bins (high, moderate, low, stable)
+# # against the union of the other three bins. This is the methodology from
+# # the original notebook (preserved here as the historical record). The two
+# # primary outputs are se_motif_list (full SE per cell type) and se_sig_list
+# # (filtered to motifs with at least one significant bin).
+# 
+# # ── 5. Run monaLisa — per cell type ───────────────────────────────────────────
+# se_motif_list <-
+#   map(combo_celltypes, function(ct) {
+# 
+#     cat("Running monaLisa for:", ct, "\n")
+#     set.seed(1L)
+# 
+#     se <-
+#       calcBinnedMotifEnrR(
+#         seqs        = seqs_list[[ct]],
+#         bins        = binned_list[[ct]]$bins,
+#         pwmL        = pwm_jaspar,
+#         background  = "otherBins",
+#         BPPARAM     = BiocParallel::MulticoreParam(4L),
+#         verbose     = TRUE
+#       )
+# 
+#     se
+# 
+#   }) %>% set_names(combo_celltypes)
+# 
+# saveRDS(se_motif_list, "objects/se_motif_list.RDS")
+# 
+# # ── 6. Filter significant motifs — per cell type ──────────────────────────────
+# se_sig_list <-
+#   map(combo_celltypes, function(ct) {
+# 
+#     se <- se_motif_list[[ct]]
+# 
+#     sig_mask <-
+#       apply(
+#         assay(se, "negLog10Padj"), 1,
+#         function(x) any(x > -log10(padj_thresh), na.rm = TRUE)
+#       )
+# 
+#     enr_mask <-
+#       apply(
+#         assay(se, "log2enr"), 1,
+#         function(x) any(abs(x) > log2enr_thresh, na.rm = TRUE)
+#       )
+# 
+#     cat(ct, ":", sum(sig_mask & enr_mask), "significant motifs\n")
+#     se[sig_mask & enr_mask, ]
+# 
+#   }) %>% set_names(combo_celltypes)
+# 
+# saveRDS(se_sig_list, "objects/se_sig_list.RDS")
+
+se_motif_opp_list <- readRDS("objects/se_motif_list.RDS")
+se_sig_opp_list   <- readRDS("objects/se_sig_list.RDS")
+
+# Sanity check: opp output should have all four bins
+stopifnot(setequal(colnames(se_motif_opp_list[[1]]),
+                   c("high", "moderate", "low", "stable")))
+stopifnot(all(c("negLog10P", "negLog10Padj", "log2enr") %in%
+              assayNames(se_motif_opp_list[[1]])))
+
+```
+
+
+# Step 3: Build all four results tables (bg + opp, full + figure-input)
+```{r}
+# # ─── bg pipeline: build comprehensive table from 2-bin SE ────────────────────
+# motif_results_bg_full <-
+#   map(combo_celltypes, function(ct) {
+#     se          <- se_motif_bg_list[[ct]]
+#     stable_col  <- which(colnames(se) == "stable")
+#     high_col    <- which(colnames(se) == "high")
+#     padj_mat    <- 10^(-assay(se, "negLog10Padj"))
+#     log2enr_mat <- assay(se, "log2enr")
+#     rd          <- rowData(se) %>% as_tibble(rownames = "motif_id")
+#     motif_name_col <-
+#       if ("motif.name" %in% colnames(rd)) "motif.name" else "name"
+# 
+#     tibble(
+#       motif_id       = rownames(se),
+#       name           = rd[[motif_name_col]],
+#       log2enr_stable = log2enr_mat[, stable_col],
+#       log2enr_high   = log2enr_mat[, high_col],
+#       padj_stable    = padj_mat[, stable_col],
+#       padj_high      = padj_mat[, high_col],
+#       celltype       = ct
+#     )
+#   }) %>%
+#   bind_rows()
+# 
+# saveRDS(motif_results_bg_full, "objects/motif_results_bg_full_v2.RDS")
+# 
+# all_sig_motif_ids_bg <-
+#   motif_results_bg_full %>%
+#   filter(
+#     (padj_stable < padj_thresh & log2enr_stable > log2enr_thresh) |
+#     (padj_high   < padj_thresh & log2enr_high   > log2enr_thresh)
+#   ) %>%
+#   pull(motif_id) %>%
+#   unique()
+# 
+# motif_results_bg <-
+#   motif_results_bg_full %>%
+#   filter(motif_id %in% all_sig_motif_ids_bg) %>%
+#   mutate(
+#     direction = case_when(
+#       padj_stable < padj_thresh & log2enr_stable > log2enr_thresh &
+#         padj_high < padj_thresh & log2enr_high > log2enr_thresh ~ "both-enriched",
+#       padj_stable < padj_thresh & log2enr_stable > log2enr_thresh ~ "stable-only",
+#       padj_high   < padj_thresh & log2enr_high   > log2enr_thresh ~ "high-only",
+#       TRUE ~ "ns"
+#     )
+#   )
+# 
+# saveRDS(motif_results_bg, "objects/motif_results_bg_v2.RDS")
+# 
+# # ─── opp pipeline: build comprehensive table from 4-bin SE with best-bin rule ─
+# # For each motif x cell type, compute log2enr and padj per bin, then identify
+# # the best bin = the bin maximizing abs(log2enr) * negLog10Padj. The best bin
+# # determines the motif's compartment classification: best bin in {stable, low}
+# # means stable-leaning, best bin in {high, moderate} means variable-leaning.
+# 
+# build_opp_long <- function(se, ct) {
+#   rd <- rowData(se) %>% as_tibble(rownames = "motif_id")
+#   motif_name_col <-
+#     if ("motif.name" %in% colnames(rd)) "motif.name" else "name"
+# 
+#   log2enr_long <-
+#     assay(se, "log2enr") %>%
+#     as.data.frame(check.names = FALSE) %>%
+#     rownames_to_column("motif_id") %>%
+#     pivot_longer(-motif_id, names_to = "bin", values_to = "log2enr")
+# 
+#   neglog_long <-
+#     assay(se, "negLog10Padj") %>%
+#     as.data.frame(check.names = FALSE) %>%
+#     rownames_to_column("motif_id") %>%
+#     pivot_longer(-motif_id, names_to = "bin", values_to = "negLog10Padj")
+# 
+#   log2enr_long %>%
+#     left_join(neglog_long, by = c("motif_id", "bin")) %>%
+#     left_join(
+#       tibble(motif_id = rd$motif_id, name = rd[[motif_name_col]]),
+#       by = "motif_id"
+#     ) %>%
+#     mutate(
+#       padj     = 10^(-negLog10Padj),
+#       bin      = factor(bin, levels = bin_levels),
+#       celltype = ct
+#     )
+# }
+# 
+# motif_results_opp_long_full <-
+#   map(combo_celltypes, function(ct) {
+#     build_opp_long(se_motif_opp_list[[ct]], ct)
+#   }) %>%
+#   bind_rows() %>%
+#   mutate(celltype = factor(celltype, levels = combo_celltypes))
+# 
+# # Best-bin per motif x celltype
+# motif_results_opp_full <-
+#   motif_results_opp_long_full %>%
+#   group_by(motif_id, name, celltype) %>%
+#   slice_max(
+#     order_by  = abs(log2enr) * negLog10Padj,
+#     n         = 1L,
+#     with_ties = FALSE
+#   ) %>%
+#   ungroup() %>%
+#   rename(best_bin = bin,
+#          log2enr_best = log2enr,
+#          padj_best = padj,
+#          negLog10Padj_best = negLog10Padj) %>%
+#   mutate(
+#     compartment_opp = case_when(
+#       best_bin %in% c("stable", "low")    ~ "stable",
+#       best_bin %in% c("high", "moderate") ~ "variable",
+#       TRUE ~ NA_character_
+#     ),
+#     significant = padj_best < padj_thresh & abs(log2enr_best) > log2enr_thresh
+#   )
+# 
+# saveRDS(motif_results_opp_full, "objects/motif_results_opp_full_v2.RDS")
+# 
+# # Figure-input opp table: motifs significant in at least one celltype
+# all_sig_motif_ids_opp <-
+#   motif_results_opp_full %>%
+#   filter(significant) %>%
+#   pull(motif_id) %>%
+#   unique()
+# 
+# motif_results_opp <-
+#   motif_results_opp_full %>%
+#   filter(motif_id %in% all_sig_motif_ids_opp)
+# 
+# saveRDS(motif_results_opp, "objects/motif_results_opp_v2.RDS")
+
+# Reload from RDS
+motif_results_bg_full  <- readRDS("objects/motif_results_bg_full_v2.RDS")
+motif_results_bg       <- readRDS("objects/motif_results_bg_v2.RDS")
+motif_results_opp_full <- readRDS("objects/motif_results_opp_full_v2.RDS")
+motif_results_opp      <- readRDS("objects/motif_results_opp_v2.RDS")
+
+message("bg: ",  n_distinct(motif_results_bg$motif_id),  " motifs reaching threshold")
+message("opp: ", n_distinct(motif_results_opp$motif_id), " motifs reaching threshold")
+
+```
+
+
+# Step 4: PWM similarity clustering for motif-archetype collapse (shared by both pipelines)
+```{r}
+# # ─── Cluster JASPAR PWMs by sequence similarity to define motif archetypes ───
+# # This addresses the issue that many JASPAR PWMs in the same TF family bind
+# # nearly identical sequences (e.g., IRF4/IRF8/IRF9 all share the ISRE-like
+# # AANNGAAA core motif). Including all 8 IRF members as independent figure
+# # entries overstates the apparent independence of the signal.
+# #
+# # Approach: pre-filter low-IC motifs (which produce NA comparisons), then
+# # compute pairwise PWM similarity using universalmotif::compare_motifs with
+# # Pearson correlation, hierarchically cluster, and cut at a similarity
+# # threshold to produce motif archetype clusters. Each cluster is represented
+# # in downstream figures by its single most-significant member per cell-type
+# # panel.
+# 
+# library(universalmotif)
+# 
+# # Step 4a: Pre-filter and compute PWM similarity matrix (one-time)
+# um_list_raw <-
+#   pwm_jaspar %>%
+#   convert_motifs() %>%
+#   set_names(map_chr(., function(m) m["name"]))
+# 
+# # Drop motifs with low average information content; compare_motifs returns
+# # NA for these against most other motifs, breaking downstream clustering
+# motif_avg_ic <- average_ic(um_list_raw)
+# message("Motifs before IC filter: ", length(um_list_raw))
+# message("Motifs with avg IC < 0.5: ", sum(motif_avg_ic < 0.5))
+# 
+# um_list <- um_list_raw[motif_avg_ic >= 0.5]
+# message("Motifs after IC filter: ", length(um_list))
+# 
+# pwm_sim_matrix_raw <-
+#   compare_motifs(
+#     motifs       = um_list,
+#     method       = "PCC",
+#     score.strat  = "a.mean",
+#     min.overlap  = 6,
+#     min.mean.ic  = 0,
+#     nthreads     = 8
+#   )
+# 
+# # Force exact symmetry
+# pwm_sim_matrix_sym <- (pwm_sim_matrix_raw + t(pwm_sim_matrix_raw)) / 2
+# 
+# # Replace any remaining NA values with 0
+# n_na_pre <- sum(is.na(pwm_sim_matrix_sym))
+# message("NA cells in similarity matrix after IC filter: ", n_na_pre)
+# pwm_sim_matrix_sym[is.na(pwm_sim_matrix_sym)] <- 0
+# 
+# # Drop motifs with non-finite self-similarity
+# diag_ok <- is.finite(diag(pwm_sim_matrix_sym))
+# message("Motifs with valid self-similarity: ", sum(diag_ok), " / ", length(diag_ok))
+# pwm_sim_matrix <- pwm_sim_matrix_sym[diag_ok, diag_ok]
+# 
+# stopifnot(all(is.finite(pwm_sim_matrix)))
+# 
+# saveRDS(pwm_sim_matrix, "objects/pwm_sim_matrix.RDS")
+
+pwm_sim_matrix <- readRDS("objects/pwm_sim_matrix.RDS")
+
+# ─── Cluster motifs at a similarity threshold ────────────────────────────────
+pwm_sim_thresh <- 0.7
+
+# Build motif-id-keyed lookup of motif names from the bg full results table
+# (bg has the cleanest motif metadata since it includes all motifs scanned)
+motif_id_to_name <-
+  motif_results_bg_full %>%
+  distinct(motif_id, name)
+
+sim_motif_ids <-
+  tibble(name = rownames(pwm_sim_matrix)) %>%
+  left_join(motif_id_to_name, by = "name") %>%
+  filter(!is.na(motif_id)) %>%
+  distinct(name, .keep_all = TRUE)
+
+sim_matrix_id_indexed <-
+  pwm_sim_matrix[sim_motif_ids$name, sim_motif_ids$name]
+rownames(sim_matrix_id_indexed) <- sim_motif_ids$motif_id
+colnames(sim_matrix_id_indexed) <- sim_motif_ids$motif_id
+
+# Defensive cleanup before hclust
+if (any(!is.finite(sim_matrix_id_indexed))) {
+  n_bad <- sum(!is.finite(sim_matrix_id_indexed))
+  warning("Found ", n_bad, " non-finite cells; replacing with 0")
+  sim_matrix_id_indexed[!is.finite(sim_matrix_id_indexed)] <- 0
+}
+
+# Clamp PCC values to [-1, 1]
+sim_matrix_id_indexed[sim_matrix_id_indexed > 1]  <- 1
+sim_matrix_id_indexed[sim_matrix_id_indexed < -1] <- -1
+
+# Hierarchical cluster, average linkage on (1 - similarity) distance
+dist_matrix <- as.dist(1 - sim_matrix_id_indexed)
+stopifnot(all(is.finite(dist_matrix)))
+hclust_motifs <- hclust(dist_matrix, method = "average")
+
+# Cut at the similarity threshold
+motif_clusters_raw <-
+  cutree(hclust_motifs, h = 1 - pwm_sim_thresh) %>%
+  enframe(name = "motif_id", value = "cluster_id") %>%
+  left_join(motif_id_to_name, by = "motif_id")
+
+archetype_labels <-
+  motif_clusters_raw %>%
+  group_by(cluster_id) %>%
+  summarize(
+    n_members         = n(),
+    member_names      = paste(sort(unique(name)), collapse = ", "),
+    archetype_label   = if_else(
+      n() == 1L,
+      first(name),
+      paste0(sort(unique(name))[1], "_archetype")
+    ),
+    .groups = "drop"
+  )
+
+motif_clusters <-
+  motif_clusters_raw %>%
+  left_join(archetype_labels, by = "cluster_id") %>%
+  arrange(cluster_id, name)
+
+saveRDS(motif_clusters, "objects/motif_clusters_v2.RDS")
+
+motif_clusters <- readRDS("objects/motif_clusters_v2.RDS")
+
+message("PWM clustering at PCC >= ", pwm_sim_thresh, ":")
+message("  Total motifs clustered: ", nrow(motif_clusters))
+message("  Total archetype clusters: ", n_distinct(motif_clusters$cluster_id))
+message("  Singletons: ",
+        archetype_labels %>% filter(n_members == 1L) %>% nrow())
+message("  Multi-member clusters: ",
+        archetype_labels %>% filter(n_members > 1L) %>% nrow())
+message("  Largest cluster size: ", max(archetype_labels$n_members))
+
+```
+
+
+# Fig. 3d: bg-pipeline cell-type-blocked split heatmap (main figure)
+```{r}
+# ─── Toggles ──────────────────────────────────────────────────────────────────
+min_log2enr_thresh    <- log2enr_thresh
+max_motifs_per_block  <- 10
+global_log2enr_thresh <- NA
+
+min_padj    <- padj_thresh
+breast_only <- TRUE
+ramp_floor  <- 0.25
+
+plot_celltypes <- if (breast_only) vector_celltypes else combo_celltypes
+ct_ordering    <- vector_celltypes
+
+sort_cts_positionally <- function(cts) {
+  cts[order(match(cts, ct_ordering))]
+}
+
+all_ct_combos_ordered <-
+  map(seq_along(ct_ordering), function(size) {
+    combn(ct_ordering, size, simplify = FALSE) %>%
+      map_chr(function(combo) paste(sort_cts_positionally(combo), collapse = "+"))
+  }) %>%
+  unlist()
+
+id_to_name_lookup <-
+  motif_results_bg %>%
+  distinct(motif_id, name)
+
+motif_ct_classified <-
+  motif_results_bg %>%
+  filter(celltype %in% plot_celltypes) %>%
+  mutate(
+    sig_stable = padj_stable < min_padj & log2enr_stable > min_log2enr_thresh,
+    sig_high   = padj_high   < min_padj & log2enr_high   > min_log2enr_thresh
+  )
+
+stable_panel_ct_membership <-
+  motif_ct_classified %>%
+  filter(sig_stable) %>%
+  select(motif_id, celltype, log2enr = log2enr_stable, padj = padj_stable)
+
+variable_panel_ct_membership <-
+  motif_ct_classified %>%
+  filter(sig_high) %>%
+  select(motif_id, celltype, log2enr = log2enr_high, padj = padj_high)
+
+build_panel_blocks <- function(panel_ct_membership) {
+  panel_ct_membership %>%
+    group_by(motif_id) %>%
+    summarize(
+      celltypes_sig = paste(
+        sort_cts_positionally(unique(as.character(celltype))),
+        collapse = "+"),
+      n_celltypes = n_distinct(celltype),
+      mean_effect = mean(log2enr),
+      max_effect  = max(log2enr),
+      .groups = "drop"
+    ) %>%
+    inner_join(id_to_name_lookup, by = "motif_id") %>%
+    mutate(
+      block_key  = celltypes_sig,
+      combo_rank = match(celltypes_sig, all_ct_combos_ordered)
+    ) %>%
+    filter(!is.na(combo_rank))
+}
+
+stable_panel_blocks   <- build_panel_blocks(stable_panel_ct_membership)
+variable_panel_blocks <- build_panel_blocks(variable_panel_ct_membership)
+
+select_motifs_for_panel <- function(panel_blocks) {
+  if (!is.na(global_log2enr_thresh)) {
+    out <- panel_blocks %>% filter(mean_effect >= global_log2enr_thresh)
+  } else {
+    out <- panel_blocks %>% filter(mean_effect >= min_log2enr_thresh)
+    if (is.finite(max_motifs_per_block)) {
+      out <-
+        out %>%
+        group_by(block_key, combo_rank) %>%
+        slice_max(mean_effect, n = max_motifs_per_block, with_ties = FALSE) %>%
+        ungroup()
+    }
+  }
+
+  out %>%
+    group_by(name) %>%
+    slice_max(mean_effect, n = 1, with_ties = FALSE) %>%
+    ungroup() %>%
+    arrange(combo_rank, desc(mean_effect)) %>%
+    mutate(col_order = row_number())
+}
+
+stable_motifs_panel   <- select_motifs_for_panel(stable_panel_blocks)
+variable_motifs_panel <- select_motifs_for_panel(variable_panel_blocks)
+
+global_max_intensity_bg <-
+  bind_rows(
+    stable_panel_ct_membership %>% select(log2enr),
+    variable_panel_ct_membership %>% select(log2enr)
+  ) %>%
+  pull(log2enr) %>%
+  max()
+
+build_panel_tile_data <- function(panel_motifs, panel_ct_membership) {
+  motif_lookup <-
+    panel_motifs %>%
+    select(motif_id, display_name = name, col_order, block_key, celltypes_sig)
+
+  expand_grid(
+    motif_id = motif_lookup$motif_id,
+    celltype = plot_celltypes
+  ) %>%
+    inner_join(motif_lookup, by = "motif_id") %>%
+    left_join(
+      panel_ct_membership %>% select(motif_id, celltype, log2enr),
+      by = c("motif_id", "celltype")
+    ) %>%
+    mutate(
+      is_sig    = !is.na(log2enr),
+      intensity = if_else(is_sig, log2enr, 0)
+    )
+}
+
+stable_tile_data   <- build_panel_tile_data(stable_motifs_panel,   stable_panel_ct_membership)
+variable_tile_data <- build_panel_tile_data(variable_motifs_panel, variable_panel_ct_membership)
+
+ramp_stable_fn <- colorRamp(c("white", "#2166AC"))
+ramp_high_fn   <- colorRamp(c("white", "#B2182B"))
+
+compute_fill <- function(intensity, is_sig, ramp_fn, max_intensity) {
+  if (!is_sig) return("#FFFFFF")
+  intensity_norm <- min(intensity / max_intensity, 1)
+  ramp_value     <- ramp_floor + (1 - ramp_floor) * intensity_norm
+  rv <- ramp_fn(ramp_value)
+  rgb(rv[1], rv[2], rv[3], maxColorValue = 255)
+}
+
+stable_tile_data <-
+  stable_tile_data %>%
+  rowwise() %>%
+  mutate(fill_hex = compute_fill(intensity, is_sig, ramp_stable_fn, global_max_intensity_bg)) %>%
+  ungroup() %>%
+  mutate(celltype = factor(celltype, levels = rev(plot_celltypes)))
+
+variable_tile_data <-
+  variable_tile_data %>%
+  rowwise() %>%
+  mutate(fill_hex = compute_fill(intensity, is_sig, ramp_high_fn, global_max_intensity_bg)) %>%
+  ungroup() %>%
+  mutate(celltype = factor(celltype, levels = rev(plot_celltypes)))
+
+build_panel_plot <- function(tile_data_panel, motif_panel, panel_label) {
+  x_breaks <- motif_panel %>% arrange(col_order) %>% pull(col_order)
+  x_labels <- motif_panel %>% arrange(col_order) %>% pull(name)
+  n_cols   <- nrow(motif_panel)
+
+  ggplot(tile_data_panel, aes(x = col_order, y = celltype, fill = fill_hex)) +
+    geom_tile() +
+    scale_fill_identity() +
+    scale_x_continuous(
+      breaks = x_breaks,
+      labels = x_labels,
+      limits = c(0.5, n_cols + 0.5),
+      expand = c(0, 0)
+    ) +
+    scale_y_discrete(expand = c(0, 0)) +
+    theme_bw() +
+    theme(
+      panel.grid.major = element_blank(),
+      panel.grid.minor = element_blank(),
+      axis.ticks       = element_blank(),
+      axis.text.x      = element_text(angle = 45, hjust = 1, vjust = 1, size = 7),
+      axis.text.y      = element_text(size = 9),
+      plot.margin      = margin(5, 5, 2, 5),
+      plot.title       = element_text(size = 9, hjust = 0)
+    ) +
+    labs(
+      x = NULL, y = NULL,
+      title = if (panel_label == "stable") "Stable-enriched motifs"
+              else                          "Variable-enriched motifs"
+    )
+}
+
+p_stable <- build_panel_plot(stable_tile_data,   stable_motifs_panel,   "stable")
+p_high   <- build_panel_plot(variable_tile_data, variable_motifs_panel, "variable")
+
+# # # # # # ## # # # # # ## # # # # # ## # # # # # ## # # # # # ## # # # # # ## # # # # # ## # # # # # ## # # # # # #
+
+make_legend_strip <- function(ramp_fn, label, max_intensity,
+                              floor_value = log2enr_thresh,
+                              tick_step   = 0.2,
+                              bar_height  = unit(4, "pt")) {
+  # Ticks at fixed increments (default 0.2) starting at floor_value,
+  # going up to (but not beyond) max_intensity
+  legend_breaks <- seq(
+    from = floor_value,
+    to   = floor(max_intensity / tick_step) * tick_step,
+    by   = tick_step
+  )
+
+  # Build per-tile gradient with limits anchored so first tick lands at bar's
+  # left edge
+  n_tiles <- 200
+  tile_x  <- seq(floor_value, max_intensity, length.out = n_tiles)
+  tile_w  <- (max_intensity - floor_value) / (n_tiles - 1)
+
+  grad_df <- tibble(
+    x = tile_x,
+    y = 1
+  )
+  grad_df$fill_hex <-
+    map_chr(grad_df$x / max_intensity, function(v) {
+      rv <- ramp_fn(ramp_floor + (1 - ramp_floor) * v)
+      rgb(rv[1], rv[2], rv[3], maxColorValue = 255)
+    })
+
+  ggplot(grad_df, aes(x = x, y = y, fill = fill_hex)) +
+    geom_tile(width = tile_w, height = 1) +
+    scale_fill_identity() +
+    scale_x_continuous(
+      expand   = c(0, 0),
+      breaks   = legend_breaks,
+      labels   = formatC(legend_breaks, format = "f", digits = 1),
+      limits   = c(floor_value - tile_w / 2, max_intensity + tile_w / 2),
+      position = "bottom"
+    ) +
+    scale_y_continuous(expand = c(0, 0)) +
+    ggh4x::force_panelsizes(rows = bar_height) +
+    theme_void(base_size = 7) +
+    theme(
+      plot.title          = element_text(size = 7, hjust = 0.5,
+                                         margin = margin(b = 2)),
+      axis.text.x         = element_text(size = 6,
+                                         margin = margin(t = 1)),
+      axis.ticks.x        = element_line(linewidth = 0.3, colour = "black"),
+      axis.ticks.length.x = unit(1.5, "pt"),
+      plot.margin         = margin(2, 2, 2, 2)
+    ) +
+    labs(title = label)
+}
+
+# # # # # # ## # # # # # ## # # # # # ## # # # # # ## # # # # # ## # # # # # ## # # # # # ## # # # # # ## # # # # # #
+
+p_leg_stable <- make_legend_strip(ramp_stable_fn, "Stable-enriched (log2enr)",   global_max_intensity_bg)
+p_leg_high   <- make_legend_strip(ramp_high_fn,   "Variable-enriched (log2enr)", global_max_intensity_bg)
+
+n_stable_cols <- nrow(stable_motifs_panel)
+n_high_cols   <- nrow(variable_motifs_panel)
+max_n_cols    <- max(n_stable_cols, n_high_cols)
+tile_width_in <- 0.18
+fig_width_in  <- 1.0 + max_n_cols * tile_width_in
+
+# ── Row construction ─────────────────────────────────────────────────────────
+# Stable row: spacer right of the panel to match the variable row width
+right_spacer_stable <- max_n_cols - n_stable_cols
+
+p_stable_row <-
+  if (right_spacer_stable > 0) {
+    p_stable + plot_spacer() +
+      plot_layout(widths = c(n_stable_cols, right_spacer_stable))
+  } else {
+    p_stable
+  }
+
+# Variable row: panel + spacer that hosts the legends (set up the base)
+right_spacer_high <- max_n_cols - n_high_cols
+
+p_high_row_base <-
+  if (right_spacer_high > 0) {
+    p_high + plot_spacer() +
+      plot_layout(widths = c(n_high_cols, right_spacer_high))
+  } else {
+    p_high
+  }
+
+# Compose the two heatmap rows
+p_main <-
+  p_stable_row /
+  p_high_row_base +
+  plot_layout(heights = c(1, 1))
+
+# ── Legend overlay via inset_element with force_panelsizes ───────────────────
+# Because the legends use force_panelsizes() internally, the colored bar
+# height is fixed at 4pt regardless of inset_element's allocated size. The
+# inset dimensions therefore only need to be large enough to contain the
+# title + bar + tick labels stacked vertically.
+legend_frac_width <- (right_spacer_high / max_n_cols) * 0.5
+legend_right_edge <- 1.0 - 0.04
+legend_left_edge  <- legend_right_edge - legend_frac_width
+
+# Vertical: each legend gets a 20pp band in the lower half of the figure.
+# Stable legend sits in the upper portion of the variable row, variable
+# legend sits in the lower portion, with a small gap between them.
+stable_leg_top    <- 0.58 + 0.2
+stable_leg_bottom <- 0.39 + 0.2
+high_leg_top      <- 0.33 + 0.2
+high_leg_bottom   <- 0.14 + 0.2
+
+p_fig3d_split <-
+  p_main +
+  inset_element(
+    p_leg_stable,
+    left     = legend_left_edge,
+    bottom   = stable_leg_bottom,
+    right    = legend_right_edge,
+    top      = stable_leg_top,
+    align_to = "full"
+  ) +
+  inset_element(
+    p_leg_high,
+    left     = legend_left_edge,
+    bottom   = high_leg_bottom,
+    right    = legend_right_edge,
+    top      = high_leg_top,
+    align_to = "full"
+  )
+
+ggsave(
+  "plots/fig3d_motif_membership_split_v10.png",
+  plot   = p_fig3d_split,
+  width  = fig_width_in,
+  height = 3.1,
+  units  = "in",
+  dpi    = 600
+)
+
+```
+
+```{r}
+# ─── Output: Fig. 3d data + comprehensive supplementary table ────────────────
+build_output_wide <- function(tile_data_panel, panel_label) {
+  tile_data_panel %>%
+    select(motif_id, display_name, celltype, is_sig, log2enr, intensity,
+           block_key, celltypes_sig, col_order) %>%
+    pivot_wider(
+      id_cols     = c(motif_id, display_name, block_key, celltypes_sig, col_order),
+      names_from  = celltype,
+      values_from = c(is_sig, log2enr, intensity),
+      names_glue  = "{celltype}_{.value}"
+    ) %>%
+    arrange(col_order) %>%
+    mutate(panel = panel_label, .before = 1)
+}
+
+stable_output_wide   <- build_output_wide(stable_tile_data,   "stable")
+variable_output_wide <- build_output_wide(variable_tile_data, "variable")
+
+stable_block_summary <-
+  stable_motifs_panel %>%
+  group_by(celltypes_sig, block_key) %>%
+  summarize(
+    n_motifs   = n(),
+    motif_list = paste(name, collapse = ", "),
+    mean_effect_range = paste0(round(min(mean_effect), 3), " - ",
+                                round(max(mean_effect), 3)),
+    .groups = "drop"
+  ) %>%
+  arrange(match(celltypes_sig, all_ct_combos_ordered))
+
+variable_block_summary <-
+  variable_motifs_panel %>%
+  group_by(celltypes_sig, block_key) %>%
+  summarize(
+    n_motifs   = n(),
+    motif_list = paste(name, collapse = ", "),
+    mean_effect_range = paste0(round(min(mean_effect), 3), " - ",
+                                round(max(mean_effect), 3)),
+    .groups = "drop"
+  ) %>%
+  arrange(match(celltypes_sig, all_ct_combos_ordered))
+
+write_xlsx(
+  list(
+    stable_motif_details   = stable_output_wide,
+    variable_motif_details = variable_output_wide,
+    stable_block_summary   = stable_block_summary,
+    variable_block_summary = variable_block_summary,
+    stable_motifs          = stable_motifs_panel,
+    variable_motifs        = variable_motifs_panel
+  ),
+  path = "output/fig3d_motif_membership_split_data.xlsx"
+)
+
+# ─── Comprehensive supplementary table ────────────────────────────────────────
+supp_classified <-
+  motif_results_bg_full %>%
+  filter(celltype %in% plot_celltypes) %>%
+  mutate(
+    sig_stable_supp = padj_stable < min_padj & log2enr_stable > 0,
+    sig_high_supp   = padj_high   < min_padj & log2enr_high   > 0
+  )
+
+stable_supp_rows <-
+  supp_classified %>%
+  filter(sig_stable_supp) %>%
+  rename(tf_symbol = name) %>%
+  transmute(
+    motif_id, tf_symbol,
+    cell_type       = celltype,
+    compartment     = "stable",
+    log2_enrichment = log2enr_stable,
+    padj_BH         = padj_stable,
+    in_fig3d        = motif_id %in% stable_motifs_panel$motif_id
+  )
+
+variable_supp_rows <-
+  supp_classified %>%
+  filter(sig_high_supp) %>%
+  rename(tf_symbol = name) %>%
+  transmute(
+    motif_id, tf_symbol,
+    cell_type       = celltype,
+    compartment     = "variable",
+    log2_enrichment = log2enr_high,
+    padj_BH         = padj_high,
+    in_fig3d        = motif_id %in% variable_motifs_panel$motif_id
+  )
+
+supp_table_long <-
+  bind_rows(stable_supp_rows, variable_supp_rows) %>%
+  mutate(cell_type   = factor(cell_type,   levels = ct_ordering),
+         compartment = factor(compartment, levels = c("stable", "variable"))) %>%
+  arrange(compartment, cell_type, desc(log2_enrichment))
+
+supp_table_wide <-
+  motif_results_bg_full %>%
+  filter(celltype %in% plot_celltypes) %>%
+  rename(tf_symbol = name) %>%
+  mutate(
+    sig_stable_supp = padj_stable < min_padj,
+    sig_high_supp   = padj_high   < min_padj
+  ) %>%
+  group_by(motif_id) %>%
+  filter(any(sig_stable_supp) | any(sig_high_supp)) %>%
+  ungroup() %>%
+  select(motif_id, tf_symbol, celltype,
+         log2enr_stable, padj_stable, log2enr_high, padj_high,
+         sig_stable_supp, sig_high_supp) %>%
+  pivot_wider(
+    id_cols     = c(motif_id, tf_symbol),
+    names_from  = celltype,
+    values_from = c(log2enr_stable, padj_stable, log2enr_high, padj_high,
+                    sig_stable_supp, sig_high_supp),
+    names_glue  = "{celltype}_{.value}"
+  ) %>%
+  mutate(in_fig3d_stable   = motif_id %in% stable_motifs_panel$motif_id,
+         in_fig3d_variable = motif_id %in% variable_motifs_panel$motif_id) %>%
+  arrange(tf_symbol)
+
+n_total_scanned        <- n_distinct(motif_results_bg_full$motif_id)
+n_stable_padj_sig      <- n_distinct(stable_supp_rows$motif_id)
+n_variable_padj_sig    <- n_distinct(variable_supp_rows$motif_id)
+n_stable_in_fig        <- n_distinct(stable_motifs_panel$motif_id)
+n_variable_in_fig      <- n_distinct(variable_motifs_panel$motif_id)
+n_supp_not_in_fig      <-
+  n_distinct(c(stable_supp_rows$motif_id, variable_supp_rows$motif_id)) -
+  n_distinct(c(stable_motifs_panel$motif_id, variable_motifs_panel$motif_id))
+
+supp_summary <-
+  tibble(
+    metric = c(
+      "Total JASPAR2024 motifs scanned",
+      "Motifs significant in at least one stable bin (padj<0.05, log2enr>0)",
+      "Motifs significant in at least one variable bin (padj<0.05, log2enr>0)",
+      "Motifs shown in Fig. 3d stable panel (padj<0.05, log2enr>0.4, max 10/block)",
+      "Motifs shown in Fig. 3d variable panel (padj<0.05, log2enr>0.4, max 10/block)",
+      "Motifs in supplementary table but NOT in Fig. 3d"
+    ),
+    n = c(
+      n_total_scanned,
+      n_stable_padj_sig,
+      n_variable_padj_sig,
+      n_stable_in_fig,
+      n_variable_in_fig,
+      n_supp_not_in_fig
+    )
+  )
+
+write_xlsx(
+  list(
+    summary         = supp_summary,
+    enrichment_long = supp_table_long,
+    enrichment_wide = supp_table_wide
+  ),
+  path = "output/Additional_file_5_Fig3d_motif_enrichment_full_results.xlsx"
+)
+
+```
+
+# Fig. S19: GREAT pathway enrichment (a) bg vs genome, (b) opp stable_vs_high
+```{r}
+# # ─── (a) bg pipeline GREAT: stable-vs-genome and high-vs-genome ──────────────
+# prev_plan <- future::plan()
+# plan(multisession, workers = length(combo_celltypes))
+# 
+# great_bg_list <-
+#   future_map(combo_celltypes, function(ct) {
+#     .worker_libs_great()
+# 
+#     gr_ext   <- binned_list[[ct]]$gr_ext
+#     bins_ext <- binned_list[[ct]]$bins_ext
+#     gr_stable <- gr_ext[bins_ext == "stable"]
+#     gr_high   <- gr_ext[bins_ext == "high"]
+# 
+#     res_stable <-
+#       great(
+#         gr         = gr_stable,
+#         gene_sets  = "msigdb:C2:CP:REACTOME",
+#         tss_source = "hg38",
+#         cores      = 1L
+#       ) %>%
+#       getEnrichmentTable() %>%
+#       as_tibble() %>%
+#       mutate(compartment = "stable", celltype = ct, .before = 1)
+# 
+#     message(str_c(timestamp(quiet = TRUE), " ", ct, " stable GREAT done"))
+# 
+#     res_high <-
+#       great(
+#         gr         = gr_high,
+#         gene_sets  = "msigdb:C2:CP:REACTOME",
+#         tss_source = "hg38",
+#         cores      = 1L
+#       ) %>%
+#       getEnrichmentTable() %>%
+#       as_tibble() %>%
+#       mutate(compartment = "variable", celltype = ct, .before = 1)
+# 
+#     message(str_c(timestamp(quiet = TRUE), " ", ct, " variable GREAT done"))
+# 
+#     bind_rows(res_stable, res_high)
+#   }, .options = my_furrr_opts) %>%
+#   set_names(combo_celltypes)
+# 
+# clear_bp_connections()
+# plan(prev_plan)
+# 
+# saveRDS(great_bg_list, "objects/great_bg_list_v2.RDS")
+
+great_bg_list <- readRDS("objects/great_bg_list_v2.RDS")
+```
+
+```{r}
+# ─── Starting point: great_bg_list already in memory ─────────────────────────
+# This chunk takes the raw rGREAT output list and produces the figure object
+# p_figS33a plus the saved PNG. Run sequentially.
+
+# ─── Step 1: Flatten + filter + label ─────────────────────────────────────────
+great_bg_df <-
+  bind_rows(great_bg_list) %>%
+  filter(p_adjust < padj_thresh) %>%
+  mutate(
+    compartment = factor(compartment, levels = c("stable", "variable")),
+    celltype    = factor(celltype,    levels = combo_celltypes),
+    description = str_remove(id, "^REACTOME_") %>%
+      str_replace_all("_", " ") %>%
+      str_to_sentence()
+  )
+
+# ─── Step 2: Reactome gene-set lookup for Jaccard similarity ─────────────────
+reactome_gs <-
+  tryCatch(
+    msigdbr(species = "Homo sapiens", category = "C2", subcategory = "CP:REACTOME"),
+    error = function(e) {
+      msigdbr(species = "Homo sapiens",
+              collection = "C2", subcollection = "CP:REACTOME")
+    }
+  ) %>%
+  as_tibble() %>%
+  select(id = gs_name, gene_symbol)
+
+reactome_gs_list <-
+  reactome_gs %>%
+  group_by(id) %>%
+  summarize(genes = list(unique(gene_symbol)), .groups = "drop")
+
+# ─── Step 3: Jaccard similarity matrix builder ───────────────────────────────
+build_jaccard_simmatrix <- function(term_ids, gs_list) {
+  panel_terms <-
+    gs_list %>%
+    filter(id %in% term_ids)
+  if (nrow(panel_terms) < 2L) return(NULL)
+  panel_genes <- panel_terms$genes
+  names(panel_genes) <- panel_terms$id
+  n <- length(panel_genes)
+  sim <- matrix(0, nrow = n, ncol = n,
+                dimnames = list(names(panel_genes), names(panel_genes)))
+  for (i in seq_len(n)) {
+    for (j in i:n) {
+      a <- panel_genes[[i]]
+      b <- panel_genes[[j]]
+      u <- length(union(a, b))
+      jacc <- if (u == 0L) 0 else length(intersect(a, b)) / u
+      sim[i, j] <- jacc
+      sim[j, i] <- jacc
+    }
+  }
+  sim
+}
+
+# ─── Step 4: rrvgo-centric reduction with synthetic-ID workaround ────────────
+# rrvgo 1.22.0 throws subscript errors on Reactome IDs because reduceSimMatrix
+# internally queries an orgdb keyed on the simMatrix rownames. We feed it
+# synthetic GO-format IDs (which rrvgo treats as unknown terms, falling back
+# to score-based ranking) and map back to real Reactome IDs after reduction.
+reduce_reactome_with_rrvgo_jaccard <- function(tbl,
+                                                gs_list,
+                                                score_col   = "p_adjust",
+                                                sim_thresh  = 0.5,
+                                                top_n       = 10L) {
+  if (nrow(tbl) < 2L) return(tbl %>% mutate(rrvgo_parent = id))
+
+  sim_matrix <- build_jaccard_simmatrix(tbl$id, gs_list)
+  if (is.null(sim_matrix) || nrow(sim_matrix) < 2L) {
+    return(
+      tbl %>%
+        arrange(.data[[score_col]]) %>%
+        slice_head(n = top_n) %>%
+        mutate(rrvgo_parent = id)
+    )
+  }
+
+  # Rename rownames/colnames with synthetic GO-format IDs to bypass rrvgo's
+  # internal orgdb subscript ops on Reactome IDs
+  real_ids       <- rownames(sim_matrix)
+  synthetic_ids  <- sprintf("GO:%07d", seq_along(real_ids))
+  id_map         <- tibble(synthetic = synthetic_ids, real = real_ids)
+
+  sim_matrix_renamed <- sim_matrix
+  rownames(sim_matrix_renamed) <- synthetic_ids
+  colnames(sim_matrix_renamed) <- synthetic_ids
+
+  scores_named <- -log10(tbl[[score_col]])
+  names(scores_named) <- tbl$id
+  scores_aligned <- scores_named[real_ids]
+  names(scores_aligned) <- synthetic_ids
+  scores_aligned[!is.finite(scores_aligned)] <- 0
+  
+  reduced <-
+    tryCatch(
+      rrvgo::reduceSimMatrix(
+        simMatrix = sim_matrix_renamed,
+        scores    = scores_aligned,
+        threshold = sim_thresh,
+        orgdb     = "org.Hs.eg.db",
+        keytype   = "ENTREZID",
+        children  = TRUE
+      ) %>% as_tibble(),
+      error = function(e) {
+        message("rrvgo reduction failed: ", conditionMessage(e),
+                "; falling back to top-N by score")
+        NULL
+      }
+    )
+
+  if (is.null(reduced)) {
+    return(
+      tbl %>%
+        arrange(.data[[score_col]]) %>%
+        slice_head(n = top_n) %>%
+        mutate(rrvgo_parent = id)
+    )
+  }
+
+  # Map synthetic IDs back to real Reactome IDs
+  reduced <-
+    reduced %>%
+    left_join(id_map, by = c("go" = "synthetic")) %>%
+    rename(real_id = real) %>%
+    left_join(id_map, by = c("parent" = "synthetic")) %>%
+    rename(real_parent = real) %>%
+    mutate(
+      go     = real_id,
+      parent = real_parent
+    ) %>%
+    select(-real_id, -real_parent)
+
+  representatives <-
+    reduced %>%
+    filter(go == parent) %>%
+    arrange(desc(score)) %>%
+    slice_head(n = top_n) %>%
+    pull(go)
+
+  parent_lookup <-
+    reduced %>%
+    select(id = go, rrvgo_parent = parent)
+
+  tbl %>%
+    filter(id %in% representatives) %>%
+    left_join(parent_lookup, by = "id") %>%
+    arrange(.data[[score_col]])
+}
+
+# ─── Step 5: Apply reduction per panel ────────────────────────────────────────
+great_bg_top <-
+  great_bg_df %>%
+  group_by(celltype, compartment) %>%
+  group_modify(function(.x, .y) {
+    reduce_reactome_with_rrvgo_jaccard(
+      tbl        = .x,
+      gs_list    = reactome_gs_list,
+      score_col  = "p_adjust",
+      sim_thresh = 0.5,
+      top_n      = 10L
+    )
+  }) %>%
+  ungroup() %>%
+  mutate(
+    term_label   = str_trunc(description, 45),
+    neg_log_padj = -log10(p_adjust)
+  )
+
+# Save the figure-generating object for reproducibility
+saveRDS(great_bg_top, "objects/great_bg_top_v2.RDS")
+
+# ─── Step 6: Build the figure ─────────────────────────────────────────────────
+p_figS33a <-
+  great_bg_top %>%
+  ggplot(aes(
+    x     = neg_log_padj,
+    y     = reorder(description, neg_log_padj),
+    size  = observed_region_hits,
+    color = compartment
+  )) +
+  geom_point() +
+  geom_vline(xintercept = -log10(padj_thresh),
+             linetype = "dashed", color = "gray50", linewidth = 0.4) +
+  scale_color_manual(values = c("stable"   = "#2166AC",
+                                "variable" = "#B2182B")) +
+  scale_size_continuous(name = "region hits", range = c(1, 4.5)) +
+  facet_wrap(~ celltype + compartment, scales = "free_y", ncol = 2) +
+  labs(
+    x        = "-log10(adj. p)",
+    y        = NULL,
+    color    = NULL,
+    title    = "GREAT Reactome enrichment vs genome-wide TSS background"#,
+    # subtitle = "Stable and variable enhancer compartments tested independently; redundant terms reduced via rrvgo with Jaccard similarity (sim_thresh = 0.5)"
+  ) +
+  theme_bw() +
+  theme(
+    panel.grid      = element_blank(),
+    axis.text.y     = element_text(size = 7),
+    strip.text      = element_text(size = 8),
+    legend.position = "right"
+  )
+
+ggsave(
+  filename = "plots/figS33a_great_bg_v2.png",
+  plot     = p_figS33a,
+  width    = 14,
+  height   = (max(8, length(combo_celltypes) * 1.5)) * 1.35,
+  units    = "in",
+  dpi      = 600
+)
+
+```
+
+# FINAL DELIVERABLE
+```{r bg_great_supplementary_table_and_curated_figure}
+# Approach: the full enrichment table is the evidence; the figure is a curated
+# visualization of biologically relevant pathways anchored to the four breast
+# cell types' stable programs; the Results narrative cites both, and the
+# variable-shared pan-breast claims are anchored to the table alone.
+
+# ─── Curated pathway list (manuscript-anchored biology) ──────────────────────
+# Each row pairs a Reactome MSigDB gs_name with the cell-type stable program
+# it anchors. Row bands in the figure are LC -> LP -> BC -> SC top to bottom.
+# EDIT (1): removed the variable-shared categories; those claims are anchored
+# directly to the full enrichment table in the supplementary data.
+curated_pathways <- tribble(
+  ~category,                                  ~panel,       ~id,                                                             ~claim_anchor,
+  # LC stable: estrogen receptor axis + circadian
+  'bold(LC) * bold(":") ~~ "ER axis"',     "LC_stable",  "REACTOME_ESR_MEDIATED_SIGNALING",                               "LC stable ER signaling",
+  'bold(LC) * bold(":") ~~ "ER axis"',     "LC_stable",  "REACTOME_ESTROGEN_DEPENDENT_GENE_EXPRESSION",                   "LC stable estrogen-dependent",
+  'bold(LC) * bold(":") ~~ "ER axis"',     "LC_stable",  "REACTOME_EXTRA_NUCLEAR_ESTROGEN_SIGNALING",                     "LC stable extra-nuclear ER",
+  'bold(LC) * bold(":") ~~ "ER axis"',     "LC_stable",  "REACTOME_CIRCADIAN_CLOCK",                                      "LC stable circadian",
+  # LP stable: Notch and RUNX
+  'bold(LP) * bold(":") ~~ "Notch/RUNX"',  "LP_stable",  "REACTOME_SIGNALING_BY_NOTCH",                                   "LP stable Notch family",
+  'bold(LP) * bold(":") ~~ "Notch/RUNX"',  "LP_stable",  "REACTOME_SIGNALING_BY_NOTCH1",                                  "LP stable Notch1",
+  'bold(LP) * bold(":") ~~ "Notch/RUNX"',  "LP_stable",  "REACTOME_SIGNALING_BY_NOTCH3",                                  "LP stable Notch3",
+  'bold(LP) * bold(":") ~~ "Notch/RUNX"',  "LP_stable",  "REACTOME_PRE_NOTCH_EXPRESSION_AND_PROCESSING",                  "LP stable pre-Notch",
+  'bold(LP) * bold(":") ~~ "Notch/RUNX"',  "LP_stable",  "REACTOME_TRANSCRIPTIONAL_REGULATION_BY_RUNX1",                  "LP stable RUNX1",
+  'bold(LP) * bold(":") ~~ "Notch/RUNX"',  "LP_stable",  "REACTOME_TRANSCRIPTIONAL_REGULATION_BY_RUNX3",                  "LP stable RUNX3",
+  # BC stable: TGF-beta superfamily + new biology (LXR, FOXO)
+  'bold(BC) * bold(":") ~~ "TGFb/Notch"',  "BC_stable",  "REACTOME_SIGNALING_BY_ACTIVIN",                                 "BC stable Activin",
+  'bold(BC) * bold(":") ~~ "TGFb/Notch"',  "BC_stable",  "REACTOME_SIGNALING_BY_NODAL",                                   "BC stable Nodal",
+  'bold(BC) * bold(":") ~~ "TGFb/Notch"',  "BC_stable",  "REACTOME_SIGNALING_BY_TGFB_FAMILY_MEMBERS",                     "BC stable TGFb family",
+  'bold(BC) * bold(":") ~~ "TGFb/Notch"',  "BC_stable",  "REACTOME_TRANSCRIPTIONAL_ACTIVITY_OF_SMAD2_SMAD3_SMAD4_HETEROTRIMER", "BC stable SMAD",
+  'bold(BC) * bold(":") ~~ "TGFb/Notch"',  "BC_stable",  "REACTOME_NR1H2_AND_NR1H3_MEDIATED_SIGNALING",                   "BC stable LXR",
+  'bold(BC) * bold(":") ~~ "TGFb/Notch"',  "BC_stable",  "REACTOME_FOXO_MEDIATED_TRANSCRIPTION_OF_OXIDATIVE_STRESS_METABOLIC_AND_NEURONAL_GENES", "BC stable FOXO oxidative",
+  # SC stable: ECM + MET
+  'bold(SC) * bold(":") ~~ "ECM/MET"',     "SC_stable",  "REACTOME_EXTRACELLULAR_MATRIX_ORGANIZATION",                    "SC stable ECM organization",
+  'bold(SC) * bold(":") ~~ "ECM/MET"',     "SC_stable",  "REACTOME_ECM_PROTEOGLYCANS",                                    "SC stable proteoglycans",
+  'bold(SC) * bold(":") ~~ "ECM/MET"',     "SC_stable",  "REACTOME_SYNDECAN_INTERACTIONS",                                "SC stable syndecan",
+  'bold(SC) * bold(":") ~~ "ECM/MET"',     "SC_stable",  "REACTOME_NON_INTEGRIN_MEMBRANE_ECM_INTERACTIONS",               "SC stable non-integrin ECM",
+  'bold(SC) * bold(":") ~~ "ECM/MET"',     "SC_stable",  "REACTOME_SIGNALING_BY_MET",                                     "SC stable MET"
+)
+
+# Validate curated list against the full enrichment table
+curated_validation <-
+  curated_pathways %>%
+  distinct(id) %>%
+  left_join(
+    great_bg_df %>% distinct(id) %>% mutate(in_data = TRUE),
+    by = "id"
+  ) %>%
+  mutate(in_data = replace_na(in_data, FALSE))
+
+missing_curated <- curated_validation %>% filter(!in_data) %>% pull(id)
+if (length(missing_curated) > 0) {
+  stop("Curated pathways missing from great_bg_df: ",
+       paste(missing_curated, collapse = ", "))
+}
+
+# ─── Curated heatmap data: every curated pathway across the 4 breast cell types
+# pulled directly from the full enrichment table; no rrvgo, no top-N
+breast_cell_types <- c("LC", "LP", "BC", "SC")
+
+# Rectangular per-compartment heatmap via complete() + factor + nesting
+# all pathways are now in a single category each, so no many-to-many issue
+curated_heatmap_long <-
+  great_bg_df %>%
+  filter(celltype %in% breast_cell_types) %>%
+  inner_join(
+    curated_pathways %>% select(id, category),
+    by = "id"
+  ) %>%
+  select(celltype, compartment, id, description, category,
+         p_adjust, fold_enrichment, observed_region_hits) %>%
+  complete(
+    celltype    = factor(breast_cell_types, levels = breast_cell_types),
+    compartment = factor(c("stable", "variable"), levels = c("stable", "variable")),
+    nesting(id, description, category),
+    fill = list(p_adjust = 1, fold_enrichment = 1, observed_region_hits = 0L)
+  ) %>%
+  mutate(
+    celltype             = factor(celltype, levels = breast_cell_types),
+    compartment          = factor(compartment, levels = c("stable", "variable")),
+    log2_fold_enrichment = log2(fold_enrichment),
+    neg_log_padj         = -log10(pmax(p_adjust, .Machine$double.xmin)),
+    is_sig               = p_adjust < padj_thresh,
+    description          = str_trunc(description, 50),
+    category             = factor(category, levels = unique(curated_pathways$category))
+  )
+
+# Pathway order within each category by mean stable log2 fold enrichment ascending
+pathway_order <-
+  curated_heatmap_long %>%
+  filter(compartment == "stable") %>%
+  group_by(category, description) %>%
+  summarize(mean_log2_fold = mean(log2_fold_enrichment), .groups = "drop") %>%
+  arrange(category, mean_log2_fold) %>%
+  pull(description)
+
+curated_heatmap_long <-
+  curated_heatmap_long %>%
+  mutate(description = factor(description, levels = pathway_order))
+
+# ─── Build Fig. S19: curated dual-compartment heatmap ────────────────────────
+# Significance circles: white fill with black stroke, sized by -log10(adj. p),
+# rendered on a gray legend background that keeps the white discs visible.
+p_figS19_curated <-
+  curated_heatmap_long %>%
+  ggplot(aes(x = celltype, y = description, fill = log2_fold_enrichment)) +
+  geom_tile(color = "white", linewidth = 0.3) +
+  geom_point(
+    data    = curated_heatmap_long %>% filter(is_sig),
+    mapping = aes(size = neg_log_padj),
+    shape   = 21,
+    fill    = "white",
+    color   = "black",
+    stroke  = 0.6
+  ) +
+  scale_fill_viridis_c(
+    name      = "log2(fold\nenrichment)",
+    option    = "viridis",
+    na.value  = "white",
+    limits    = c(0, NA)
+  ) +
+  scale_size_continuous(
+    name   = "-log10(adj. p)",
+    range  = c(0.5, 4),
+    breaks = c(50, 150, 300)
+  ) +
+  scale_x_discrete(expand = c(0, 0)) +
+  scale_y_discrete(expand = c(0, 0)) +
+  facet_grid(
+    category ~ compartment,
+    scales   = "free_y",
+    space    = "free_y",
+    labeller = labeller(category = label_parsed)
+  ) +  
+  guides(
+    size = guide_legend(
+      override.aes = list(fill = "white", color = "black",
+                          shape = 21, stroke = 0.6)
+    )
+  ) +
+  labs(
+    x        = NULL,
+    y        = NULL,
+    title    = "Curated Reactome enrichment across breast cell types") +
+  theme_bw() +
+  theme(
+    panel.grid            = element_blank(),
+    axis.text.y           = element_text(size = 7),
+    axis.text.x           = element_text(size = 9),
+    strip.text.y          = element_text(size = 9, angle = 0, hjust = 0),
+    strip.text.x          = element_text(size = 9),
+    legend.position       = "right",
+    legend.key.width      = unit(0.4, "cm"),
+    legend.background     = element_rect(fill = "gray85", color = NA),
+    legend.key            = element_rect(fill = "gray85", color = NA),
+    legend.box.background = element_rect(fill = "gray85", color = NA)
+  )
+
+ggsave(
+  filename = "plots/figS19_great_curated_breast_heatmap_v1.png",
+  plot     = p_figS19_curated,
+  width    = 11,
+  height   = max(8, nrow(curated_pathways) * 0.35),
+  units    = "in",
+  dpi      = 600
+)
+
+# ─── Build the claims-audit table for Results paragraph verification ─────────
+# EDIT (4): removed the all_breast_var case; the figure now only anchors the
+# four stable-program claims, and variable-shared claims trace directly to
+# great_full_results
+claims_audit <-
+  curated_pathways %>%
+  left_join(
+    great_bg_df %>%
+      filter(celltype %in% breast_cell_types) %>%
+      select(celltype, compartment, id, description,
+             p_value, p_adjust,
+             observed_region_hits, fold_enrichment) %>%
+      mutate(log2_fold_enrichment = log2(fold_enrichment)),
+    by = "id"
+  ) %>%
+  mutate(
+    panel_match = case_when(
+      panel == "LC_stable" ~ celltype == "LC" & compartment == "stable",
+      panel == "LP_stable" ~ celltype == "LP" & compartment == "stable",
+      panel == "BC_stable" ~ celltype == "BC" & compartment == "stable",
+      panel == "SC_stable" ~ celltype == "SC" & compartment == "stable",
+      TRUE                  ~ NA
+    )
+  ) %>%
+  filter(panel_match) %>%
+  arrange(category, claim_anchor, celltype, compartment) %>%
+  select(category, panel, claim_anchor,
+         celltype, compartment, id, description,
+         p_adjust, fold_enrichment, log2_fold_enrichment, observed_region_hits)
+
+# ─── Export the supplementary materials ──────────────────────────────────────
+write_xlsx(
+  list(
+    great_full_results = great_bg_df %>%
+      arrange(celltype, compartment, p_adjust) %>%
+      mutate(log2_fold_enrichment = log2(fold_enrichment)) %>%
+      select(celltype, compartment, id, description,
+             p_value, p_adjust,
+             observed_region_hits, fold_enrichment, log2_fold_enrichment),
+    curated_pathway_list = curated_pathways,
+    curated_heatmap_data = curated_heatmap_long %>%
+      arrange(category, description, celltype, compartment) %>%
+      select(category, celltype, compartment, id, description,
+             p_adjust, fold_enrichment, log2_fold_enrichment,
+             observed_region_hits, is_sig, neg_log_padj),
+    claims_audit = claims_audit,
+    analysis_metadata = tibble(
+      parameter = c("background", "tss_source", "genome", "msigdb_collection",
+                    "msigdb_subcollection", "padj_method", "padj_threshold",
+                    "curation_basis", "figure_selection", "figure_fill_metric",
+                    "msigdbr_version", "rGREAT_version", "session_date"),
+      value     = c("genome-wide TSS (bg)", "hg38 RefSeq TSS", "hg38",
+                    "C2", "CP:REACTOME", "Benjamini-Hochberg",
+                    as.character(padj_thresh),
+                    "manual curation against established mammary biology",
+                    "full enrichment table is primary evidence; figure is curated visualization",
+                    "log2(fold_enrichment) with limits = c(0, NA)",
+                    as.character(packageVersion("msigdbr")),
+                    as.character(packageVersion("rGREAT")),
+                    format(Sys.Date(), "%Y-%m-%d"))
+    )
+  ),
+  path = "output/figS19_great_curated_breast_supplementary.xlsx"
+)
+message("Wrote: output/figS19_great_curated_breast_supplementary.xlsx")
+message("Wrote: plots/figS19_great_curated_breast_heatmap_v1.png")
+```
+# Paper checks
+```{r}
+# Check 1: BC stable NR1H2/NR1H3 signaling values for Results paragraph
+great_bg_df %>%
+  filter(celltype == "BC",
+         compartment == "stable",
+         id == "REACTOME_NR1H2_AND_NR1H3_MEDIATED_SIGNALING") %>%
+  select(id, description, p_value, p_adjust,
+         fold_enrichment, observed_region_hits) %>%
+  print(width = Inf)
+
+# Diagnostic: what is reactome_gs_list actually?
+str(reactome_gs_list, max.level = 1)
+# If it's a tibble/data.frame, peek at the columns:
+if (is.data.frame(reactome_gs_list)) {
+  print(head(reactome_gs_list, 3))
+}
+
+# Build a defensive gs_name -> gene_count lookup that works regardless of
+# whether reactome_gs_list is a named list of character vectors, a data.frame
+# with (gs_name, gene_symbol) rows, or keyed by gs_exact_source
+get_gene_set_sizes <- function(ids) {
+  # Case A: named list of character vectors keyed by gs_name (REACTOME_*)
+  if (is.list(reactome_gs_list) && !is.data.frame(reactome_gs_list)) {
+    if (all(startsWith(names(reactome_gs_list), "REACTOME_"))) {
+      return(map_int(ids, function(x) {
+        g <- reactome_gs_list[[x]]
+        if (is.null(g)) NA_integer_ else length(g)
+      }))
+    }
+    # Case B: named list keyed by Reactome stable ID (R-HSA-*)
+    if (any(startsWith(names(reactome_gs_list), "R-HSA-"))) {
+      id_map <-
+        msigdb_to_reactome_id %>%
+        filter(gs_name %in% ids) %>%
+        select(gs_name, gs_exact_source) %>%
+        deframe()
+      return(map_int(ids, function(x) {
+        src <- id_map[x]
+        if (is.na(src) || is.null(reactome_gs_list[[src]])) NA_integer_
+        else length(reactome_gs_list[[src]])
+      }))
+    }
+  }
+  # Case C: data.frame with (gs_name, gene_symbol) rows
+  if (is.data.frame(reactome_gs_list) &&
+      all(c("gs_name", "gene_symbol") %in% colnames(reactome_gs_list))) {
+    sizes <-
+      reactome_gs_list %>%
+      filter(gs_name %in% ids) %>%
+      group_by(gs_name) %>%
+      summarize(n = n_distinct(gene_symbol), .groups = "drop") %>%
+      deframe()
+    return(map_int(ids, function(x) {
+      if (x %in% names(sizes)) sizes[[x]] else NA_integer_
+    }))
+  }
+  # Fallback: query msigdbr directly
+  message("reactome_gs_list structure not recognized; querying msigdbr directly")
+  msigdb_reactome <-
+    tryCatch(
+      msigdbr::msigdbr(species       = "Homo sapiens",
+                       collection    = "C2",
+                       subcollection = "CP:REACTOME"),
+      error = function(e)
+        msigdbr::msigdbr(species     = "Homo sapiens",
+                         category    = "C2",
+                         subcategory = "CP:REACTOME")
+    )
+  sizes <-
+    msigdb_reactome %>%
+    filter(gs_name %in% ids) %>%
+    group_by(gs_name) %>%
+    summarize(n = n_distinct(gene_symbol), .groups = "drop") %>%
+    deframe()
+  map_int(ids, function(x) {
+    if (x %in% names(sizes)) sizes[[x]] else NA_integer_
+  })
+}
+
+# ─── Check 2 (re-run with defensive lookup) ──────────────────────────────────
+bc_stable_size_check <-
+  great_bg_df %>%
+  filter(celltype == "BC",
+         compartment == "stable",
+         id %in% bc_stable_claim_ids) %>%
+  mutate(gene_set_size = get_gene_set_sizes(id)) %>%
+  select(id, description, gene_set_size,
+         observed_region_hits, fold_enrichment, p_adjust) %>%
+  arrange(desc(fold_enrichment))
+
+print(bc_stable_size_check, width = Inf)
+
+bc_stable_size_context <-
+  great_bg_df %>%
+  filter(celltype == "BC",
+         compartment == "stable",
+         p_adjust < padj_thresh) %>%
+  mutate(gene_set_size = get_gene_set_sizes(id)) %>%
+  filter(!is.na(gene_set_size)) %>%
+  mutate(size_bin = cut(gene_set_size,
+                        breaks = c(0, 25, 75, 150, 300, Inf),
+                        labels = c("<25", "25-75", "75-150", "150-300", ">300"))) %>%
+  group_by(size_bin) %>%
+  summarize(
+    n_pathways  = n(),
+    median_fold = median(fold_enrichment),
+    q90_fold    = quantile(fold_enrichment, 0.90),
+    max_fold    = max(fold_enrichment),
+    .groups     = "drop"
+  )
+
+print(bc_stable_size_context, width = Inf)
+
+# ─── Check 3b: LXR fold per breast cell type in stable compartment ───────────
+lxr_per_celltype <-
+  great_bg_df %>%
+  filter(compartment == "stable",
+         celltype %in% c("LC", "LP", "BC", "SC"),
+         id == "REACTOME_NR1H2_AND_NR1H3_MEDIATED_SIGNALING") %>%
+  select(celltype, p_adjust, fold_enrichment, observed_region_hits)
+
+print(lxr_per_celltype)
+```
+
+
+
+
