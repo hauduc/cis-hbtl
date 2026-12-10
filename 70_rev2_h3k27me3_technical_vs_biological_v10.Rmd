@@ -1,0 +1,2307 @@
+---
+title: "Reviewer 2: is the excess inter-individual variability of H3K27me3 technical or biological?"
+output:
+  html_document:
+    self_contained: false
+knit: (function(input, ...) rmarkdown::render(input, output_dir = tempdir()))
+---
+
+Free-standing. Depends on `00_setup.R` and the saved objects listed in section 1. Run from
+the project root, i.e. the directory containing `00_setup.R`, `objects/`, `plots/` and `output/`. Nothing here needs
+the alignments or the theta model itself.
+
+**Version history.**
+
+- v1: first full run (results returned as `rev2_h3k27me3_variability_tables_v1.xlsx`).
+- v2: section 4b adds the test of variability against each modality's median false-negative
+  rate (sheet `theta_variability_vs_error`); axis labels use plain Greek θ and ρ, and the
+  figures they change are saved as `_v2`; section 9 also writes the manuscript's additional
+  file of sensitivity analyses. The two RDS caches keep their `_v1` names because their
+  contents are unchanged, so a v2 run reuses them.
+- v3: the additional file is renamed for its place in manuscript v2.8. Nothing is computed
+  differently, and its contents are those of the v2 run.
+- v4: the additional file gets a name without a number (it is Additional file 7, Table S6,
+  in manuscript v2.9), so later renumbering of the manuscript does not change it.
+- v5: renamed into the 70_ series. The manuscript now has one supplementary figure for the
+  H3K27me3 question (Fig. S6 of manuscript v2.10), which replaces the three composites of
+  section 9: four panels, each saved as its own PNG without a panel letter, plus an untagged
+  composite for checking the layout. Section 4b adds one plot for it: each modality's
+  variability against its libraries' median false-negative rate. Nothing is computed
+  differently; the tables, the additional file and the two RDS caches are those of v2–v4.
+- v6: two tests for the claims of the Results paragraph on detection errors (section 4b).
+  `theta_fnr_paired_tests` compares H3K27me3 libraries with the H3K27ac and H3K4me3 libraries
+  of the same individual and cell type. `theta_var_within_mark` asks whether variability rises
+  with the false-negative rate within each mark, where the narrow/broad split cannot drive it.
+  Both sheets join the additional file. Fig. S6 is laid out for a US Letter page (7.5 in wide,
+  7.2 in tall, printed at 100%): panel a gains boxplots, each panel keeps its own legend on
+  the right, and panel c's label adds the within-mark correlation. The theta tables and the
+  two RDS caches are unchanged, so a v6 run reuses the caches.
+- v7: records the calculations behind manuscript v2.12 and checks its numbers. Section 4c
+  counts how many libraries call each occupied bin and adds `theta_confidence_by_calls`: the
+  observed share of bins with an upper bound below 0.75 for each count, beside the interval the
+  model's second stage gives at the modality's median error rates (the basis of the Fig. S6b
+  caption). This changes the section 4c cache to `rev2_theta_ci_counts_v2.RDS`, so section 4c
+  must run again (10-40 min). The new sheet joins the tables workbook (`_v4`) and the
+  additional file (`_v3`). New section 10 recomputes every number quoted in the H3K27me3
+  passages of v2.12 and writes `output/rev2_manuscript_numbers_v2.12.csv` with a match flag
+  for each.
+- v8: the v7 run matched all 43 numbers quoted in the v2.12 text. Its two failures were checks
+  of my own reasoning, built on the `expected_*` columns, which give every library the
+  modality's median error rates. Because error rates differ widely between the libraries of a
+  modality, those columns misjudge which bins meet the panel b criterion. Section 10 now checks
+  the Fig. S6b caption of v2.13 against the observed shares in `theta_confidence_by_calls`.
+  The section 4c notes and the additional file's README (now `_v4`) say so. Nothing upstream
+  is recomputed: sections 9 and 10 can be rerun alone.
+- v9: presence is defined only by MACS2 peak calls, whose thresholds account for each library's
+  overall depth and local background. The bigWig section (former section 8), which measured
+  occupancy from rescaled treatment pileups, is removed with its constants, inputs, cache,
+  sheets and plots, and sections 9 and 10 become sections 8 and 9. Fig. S6d now shows the call-based coupling test of section 5 for all five
+  analyses (`rev2_fig_s6_d_expression_coupling_v1.png`). Marks follow `vector_marks` along
+  every axis, in every legend and in the order of the coupling facets (H3K27ac, H3K4me1,
+  H3K4me3, H3K36me3, H3K27me3, H3K9me3), and every plot that orders marks is saved under the
+  next version number. In the Fig. S6 composite, panel c's x-axis label sits under its own
+  axis. Nothing upstream is computed differently; tables list the coupling analyses in the new
+  order. Section 9 checks the numbers of manuscript v2.14.
+- v10: the v9 run matched all 48 numbers quoted in v2.14. The gray bars of the coupling plots
+  (Fig. S6d among them) now span each null's one-sided 5% critical values instead of its
+  central 95%, so a point beyond its bar on the expected side is exactly a test with
+  p < 0.05; under the old bars, three such tests sat just inside. Section 5 adds these
+  critical values to `coupling_tests` (`null_median_q05`, `null_median_q95`) and must run
+  again; sections 6 and 7 are unchanged. Section 9 checks that every bar agrees with its test.
+
+**The question.** Fig. 2a reports that H3K27me3 is more variable across individuals than
+the active marks. Reviewer 2 (Genome Biology) argued that this could be technical: broad
+H3K27me3 domains are called less reproducibly than sharp active-mark peaks, so a domain
+present in every individual may simply be missed in some libraries. The theta model
+corrects for each library's overall false-negative and false-positive rates, but not for
+loci that are harder to detect than others, which is the reviewer's specific point.
+
+The two accounts make opposite predictions, and each section tests one of them.
+
+| Section | Technical account predicts | Biological account predicts |
+|---|---|---|
+| 4a. Theta, all six marks | H3K36me3 and H3K9me3, called with the same `--broad` settings, are as variable as H3K27me3 | broad calling alone does not make a mark variable |
+| 4b-c. The theta model's own error estimates | H3K27me3's excess variability is no more than its libraries' estimated miss rates can produce, so the model is not confident that its variable bins are truly variable | the model, which already discounts each library's miss rate, is confident that many H3K27me3 bins are below full occupancy |
+| 5. Expression coupling | whether an individual's promoter carries an H3K27me3 call says nothing about that individual's expression of the gene | individuals with the call express the gene less than individuals without it |
+| 6. Unit-level recurrence | the excess disappears when whole domains, not 50 bp bins, are scored as present or absent (fragmentation and boundary jitter) | the excess persists at the domain level |
+| 7. Signal-matched recurrence | the excess is confined to weak domains near the calling threshold, and vanishes against H3K36me3 at matched enrichment | the excess persists among strong domains and at matched enrichment |
+
+Section 5 also runs H3K4me3 and H3K27ac (promoters) and H3K36me3 (gene bodies) as
+positive controls of the opposite sign: if the test cannot recover their known positive
+link with transcription, a null H3K27me3 result means nothing.
+
+**Libraries.** Every section uses the libraries the theta model used: all 191 primary-cell
+libraries except the 12 that failed QC (Individual 2's H3K27me3 and H3K36me3 in all four cell
+types, its H3K4me3 in BC and LC, and its H3K4me1 in LP and SC). Section 4b checks this against
+the model's own files and stops if they differ.
+
+**Figures** (all in `plots/`)
+
+| File | Content |
+|---|---|
+| `rev2_theta_by_mark_v3.png` | fraction of occupied bins with theta < 0.5, all six marks, by feature |
+| `rev2_theta_error_rates_v3.png` | each library's false-negative rate and its false-positive rate as used for theta, from the theta model |
+| `rev2_theta_variability_vs_error_v3.png` | each modality's fraction of occupied bins with theta < 0.5 against its libraries' median false-negative rate, with the correlation across and within marks (section 4b) |
+| `rev2_theta_confidence_v3.png` | fraction of occupied bins the model places confidently below the consistent threshold (section 4c) |
+| `rev2_coupling_overview_v3.png` | expression difference between marked and unmarked individuals, with the permutation null's one-sided 5% critical values |
+| `rev2_coupling_by_theta_v4.png` | the same, split by the promoter's theta category |
+| `rev2_unit_recurrence_by_mark_v2.png` | fraction of peak units called in every individual, all six marks |
+| `rev2_recurrence_by_signal_decile_v2.png` | that fraction within each mark's signal deciles |
+| `rev2_broad_marks_matched_signal_v1.png` | broad marks compared within shared signal bins |
+| `rev2_fig_s6_a_false_negative_rates_v3.png` | Fig. S6 panel a (7.5 × 2.3 in): each library's false-negative rate, with boxplots |
+| `rev2_fig_s6_b_theta_confidence_v3.png` | Fig. S6 panel b (3.4 × 2.5 in): occupied bins with theta's 97.5% bound < 0.75, genome-wide (section 4c) |
+| `rev2_fig_s6_c_variability_vs_error_v3.png` | Fig. S6 panel c (4.1 × 2.5 in): variability against the libraries' median false-negative rate |
+| `rev2_fig_s6_d_expression_coupling_v2.png` | Fig. S6 panel d (7.5 × 2.4 in): expression difference between individuals with and without a peak, all five analyses (section 5) |
+| `rev2_fig_s6_composite_v4.png` | the four panels at page size (7.5 × 7.2 in), without letters, to check the layout |
+
+**Tables** — written to `output/rev2_h3k27me3_variability_tables_v6.xlsx`. The sheets reported
+in the manuscript are also written, with a README sheet, to
+`output/rev2_additional_file_h3k27me3_sensitivity_v6.xlsx` (Additional file 7, Table S6, of manuscript v2.15).
+Section 9 writes `output/rev2_manuscript_numbers_v2.15.csv`: each number quoted in the
+manuscript's H3K27me3 passages, its recomputed value and whether they match.
+
+| Sheet | Content |
+|---|---|
+| `libraries` | every primary-cell library, and whether it was used |
+| `theta_by_mark` | fraction of occupied bins with theta below 0.25, 0.5 and 0.75, per modality and feature |
+| `theta_h3k27me3_contrasts` | H3K27me3 minus each other mark, per feature |
+| `theta_library_error_rates` | each library's false-negative rate, raw and scaled false-positive rates, and peak coverage |
+| `theta_error_vs_peak_coverage` | Spearman correlation of false-negative rate with peak coverage, per modality |
+| `theta_error_summary` | the rates per modality, with the recurrence that library error alone would allow |
+| `theta_fnr_paired_tests` | H3K27me3 libraries against the H3K27ac and H3K4me3 libraries of the same individual and cell type: paired differences in false-negative rate |
+| `theta_variability_vs_error` | Spearman correlation, across modalities, of theta variability with the libraries' median false-negative rate |
+| `theta_var_within_mark` | the same relationship within marks: linear model with mark as a fixed effect, and Spearman correlation of mark-centred values |
+| `theta_confidence` | posterior-interval counts per modality and feature (section 4c) |
+| `theta_confidence_by_calls` | the genome-wide counts split by the number of libraries calling each bin, with the interval expected at the modality's median error rates (section 4c) |
+| `coupling_tests` | permutation tests of expression coupling, per analysis, cell type, presence rule and stratum |
+| `coupling_gene_level` | per-gene expression differences behind the primary tests |
+| `unit_recurrence` | recurrence of peak units across individuals, per modality and presence rule |
+| `unit_recurrence_by_decile` | the same within each mark's signal deciles |
+| `broad_matched_signal` | broad marks within shared signal bins |
+| `broad_matched_glm` | odds of a unit being called in every individual, H3K27me3 and H3K9me3 versus H3K36me3, with and without signal adjustment |
+
+# 1. Environment, constants, paths
+
+```{r}
+# ─── environment ──────────────────────────────────────────────────────────────
+if (!file.exists("00_setup.R")) {
+  stop("Not found: 00_setup.R (working directory is ", getwd(), ")")
+}
+
+suppressWarnings(suppressMessages(suppressPackageStartupMessages(source("00_setup.R"))))
+
+# 00_setup.R ends with plan(multisession, workers = 120). Only section 4c uses futures,
+# and it sets its own, smaller worker count before it does.
+
+# Fail fast if 00_setup.R did not provide what this notebook relies on
+required_from_setup <-
+  c("vector_marks",
+    "vector_celltypes",
+    "vector_modalities",
+    "vector_celltype_colors",
+    "vector_mark_colors",
+    "cohort_metadata_v2",
+    "const_canonical_autosomes",
+    "join_overlap_intersect",
+    "filter_by_non_overlaps",
+    "reduce_ranges",
+    "read_bed",
+    "BigWigFile",
+    "rowRanks",
+    "rowSds",
+    "write_xlsx",
+    "wrap_plots",
+    "future_map")
+
+missing_from_setup <-
+  required_from_setup[!map_lgl(required_from_setup, function(nm) exists(nm))]
+
+if (length(missing_from_setup) > 0) {
+  stop("00_setup.R did not put these on the search path: ",
+       str_c(missing_from_setup, collapse = ", "))
+}
+
+# ─── constants: marks ─────────────────────────────────────────────────────────
+# Marks in plotting order: the three called as narrow peaks, then the three called with
+# MACS2 --broad (Methods: q < 0.01 for narrow marks; --broad with q < 0.05 for broad ones).
+# Marks in the order of vector_marks (00_setup.R): the narrow marks, then the broad ones
+const_marks_narrow <- c("H3K27ac", "H3K4me1", "H3K4me3")
+const_marks_broad  <- c("H3K36me3", "H3K27me3", "H3K9me3")
+const_mark_order   <- c(const_marks_narrow, const_marks_broad)
+
+if (!identical(const_mark_order, vector_marks)) {
+  stop("const_mark_order differs from vector_marks: ", str_c(const_mark_order, collapse = ", "))
+}
+
+# Mark x gene feature pairs tested for expression coupling in section 5.
+# expected_sign is the direction an intact biological link predicts: H3K4me3 and H3K27ac
+# at promoters and H3K36me3 over gene bodies accompany transcription (+1); H3K27me3
+# represses it (-1). The H3K27me3 gene-body row is a sensitivity check for broad domains
+# that blanket the whole gene rather than sitting on the promoter.
+# Rows follow vector_marks, which sets the facet order of the coupling plots.
+const_coupling_analyses <-
+  tribble(
+    ~mark,      ~feature,    ~expected_sign,
+    "H3K27ac",  "promoter",   1,
+    "H3K4me3",  "promoter",   1,
+    "H3K36me3", "gene_body",  1,
+    "H3K27me3", "promoter",  -1,
+    "H3K27me3", "gene_body", -1
+  ) %>%
+  mutate(analysis = str_c(mark, " (", str_replace(feature, "_", " "), ")"))
+
+# ─── constants: libraries ─────────────────────────────────────────────────────
+# Libraries left out of the theta model, as listed in Jonathan's sample sheet
+# (mammary_analysis/wasp_peaks_meta_df_qc_fail_annotated, 0 = excluded) and confirmed by the
+# library counts in the theta tables. These are the QC failures also excluded in
+# 21_variance_across_cohort_v2 and 40_paper_fig.1_cluster_all_v8; several have a few
+# thousand peaks where their mark's median library has over 100k. Excluding them makes every
+# section here use the same libraries as Fig. 2a.
+# Switch: keep TRUE. FALSE re-admits failed libraries, which adds technical absences by design;
+# section 4b then reports the mismatch with the theta model instead of stopping.
+const_exclude_qc_flagged_libraries <- TRUE
+
+qc_flagged_libraries <-
+  tribble(
+    ~mark,      ~sample,           ~qc_flag,
+    "H3K4me1",  "Individual_2_LP", "QC flag (Fig. 1)",
+    "H3K4me1",  "Individual_2_SC", "QC flag (Fig. 1)",
+    "H3K4me3",  "Individual_2_BC", "QC flag (Fig. 1)",
+    "H3K4me3",  "Individual_2_LC", "QC flag (Fig. 1)",
+    "H3K27me3", "Individual_2_BC", "QC flag (Fig. 1)",
+    "H3K27me3", "Individual_2_LP", "QC flag (Fig. 1)",
+    "H3K27me3", "Individual_2_LC", "QC flag (Fig. 1)",
+    "H3K27me3", "Individual_2_SC", "QC flag (Fig. 1)",
+    "H3K36me3", "Individual_2_BC", "QC flag (Fig. 1)",
+    "H3K36me3", "Individual_2_LP", "QC flag (Fig. 1)",
+    "H3K36me3", "Individual_2_LC", "QC flag (Fig. 1)",
+    "H3K36me3", "Individual_2_SC", "QC flag (Fig. 1)",
+    "H3K9me3",  "Individual_6_BC", "library missing"
+  )
+
+# ─── constants: presence calls ────────────────────────────────────────────────
+# A library "marks" a feature when its peaks cover at least this fraction of it, and at
+# least 1 bp in every case. any_overlap = at least 1 bp.
+# Genes (section 5) use quarter_covered as the primary rule: one stray fragment touching
+# a 30 kb gene body is weak evidence that the gene carries H3K36me3.
+# Units (sections 6-7) use any_overlap as the primary rule: a unit exists only because
+# some library called a peak there, so asking whether each other library's peaks touch it
+# at all is the definition that cannot be fooled by fragmentation or boundary jitter.
+const_presence_min_frac <-
+  c(any_overlap     = 0,
+    quarter_covered = 0.25,
+    half_covered    = 0.5)
+
+const_rule_genes_primary <- "quarter_covered"
+const_rule_units_primary <- "any_overlap"
+
+# ─── constants: expression ────────────────────────────────────────────────────
+# A gene enters a coupling test in a cell type only if at least one individual expresses
+# it at RPKM >= 1. A gene silent in everyone cannot show an expression difference, and
+# including it would only dilute a real coupling toward zero.
+const_min_rpkm_expressed <- 1
+const_rpkm_pseudocount   <- 1
+
+# ─── constants: strata ────────────────────────────────────────────────────────
+# Fraction of available individuals whose library marks the gene, for section 5 strata
+const_fraction_marked_levels <-
+  c("marked in <= 1/4",
+    "intermediate",
+    "marked in >= 3/4")
+
+# Promoter theta strata for section 5; the paper's highly and moderately variable
+# categories are merged so that each stratum keeps enough genes.
+# Labels: theta = 0 (unoccupied), theta <= 0.5 (highly or moderately variable),
+# 0.5-0.75 (slightly variable), > 0.75 (stable).
+const_theta_strata_levels <-
+  c("theta = 0",
+    "theta <= 0.5",
+    "theta 0.5-0.75",
+    "theta > 0.75")
+
+# How those strata are printed on plot axes (plain Greek θ; the PNG font has no math italic 𝜃)
+theta_strata_display <-
+  c("theta = 0"      = "θ = 0",
+    "theta <= 0.5"   = "θ ≤ 0.5",
+    "theta 0.5-0.75" = "θ 0.5–0.75",
+    "theta > 0.75"   = "θ > 0.75")
+
+# Number of signal bins in section 7
+const_n_signal_bins <- 10
+
+# ─── constants: theta model error rates (section 4b) ──────────────────────────
+# The error rates were estimated from this many randomly sampled 50 bp bins per modality.
+# Before computing theta, the model script multiplied each false-positive rate by this
+# number divided by the number of sampled bins with a peak in at least one library (line 63
+# of mammary_sample_specific_latent_peak_model_no_zero_0.125_0.125_priors_fixed_epsilon_argparse.py).
+const_theta_error_sample_size <- 5000
+
+# ─── constants: theta model confidence (section 4c) ───────────────────────────
+# Switch: TRUE reads the per-bin theta probability tables (24 modalities x 22 autosomes)
+# to count how many occupied bins the model places confidently below full occupancy.
+const_run_theta_ci_section <- TRUE
+
+# Chromosomes read, and the theta value that separates "slightly variable" from
+# "consistent" in the paper's categories
+const_theta_chromosomes          <- const_canonical_autosomes
+const_theta_consistent_threshold <- 0.75
+
+# The second stage of the theta model, recomputed for one presence pattern (section 4c): the
+# Beta(0.125, 0.125) prior on theta and the number of cells in [0, 1] used to integrate the
+# posterior. The prior is infinite at 0 and 1, so each cell gets its exact prior mass from
+# pbeta() rather than a density at a point.
+const_theta_prior_shape <- 0.125
+const_theta_grid_cells  <- 100000
+
+# Workers for reading the probability tables. multisession starts separate R processes (not
+# forks), so it does not hang inside RStudio the way mclapply and MulticoreParam do.
+const_theta_ci_workers <- 12
+
+const_seed <- 0
+
+# ─── paths ────────────────────────────────────────────────────────────────────
+path_list_peak           <- "objects/list_peak.RDS"
+path_rpkms_gr            <- "objects/ba_rpkms_gr.RDS"
+path_promoter_positions  <- "objects/ba_promoter_positions.RDS"
+path_var_increments_all  <- "objects/ba_whole_genome_anno_chr_all_var_increments_all.RDS"
+path_var_increments_feat <- "objects/ba_whole_genome_anno_chr_all_var_increments_features.RDS"
+path_promoter_theta      <- "objects/ba_promoters_rpkm_bayes_anno_clean_no_rpkm_filter_summarized.RDS"
+path_txdb_grlist_ba      <- "objects/txdb_grlist_ba.RDS"
+path_blacklist           <- "/projects/epigenomics3/epigenomics3_results/users/ahauduc/arp/genome_data/blacklists/hg38-blacklist.v2.bed"
+
+# Final theta model run (Jonathan Steif): per-library error-rate estimates and the per-bin
+# probability tables that ba_whole_genome_anno_chr_all was built from
+path_theta_dir           <- "/projects/epigenomics_assembly/IA/mammary_analysis/wasp_prob_tables_failed_removed_prior_updated"
+
+# The sampled bins behind the error rates: one file per modality, one row per library at
+# each sampled bin with a peak in at least one library (section 4b)
+path_theta_sampled_bins_dir <- "/projects/epigenomics_assembly/IA/mammary_analysis/scripts/wasp_prob_tables_calc_failed_removed_prior_updated/non_zero_csv"
+
+dir_plots   <- "plots"
+dir_output  <- "output"
+dir_objects <- "objects"
+
+# Written by this notebook
+path_tables_out      <- file.path(dir_output,  "rev2_h3k27me3_variability_tables_v6.xlsx")   # EDITED
+# v2 adds the number of libraries calling each bin; the v1 cache cannot be reused
+path_theta_ci_cache  <- file.path(dir_objects, "rev2_theta_ci_counts_v2.RDS")
+# The manuscript's additional file of sensitivity analyses (Additional file 7, Table S6, of manuscript v2.15)
+path_additional_file <- file.path(dir_output,  "rev2_additional_file_h3k27me3_sensitivity_v6.xlsx")   # EDITED
+# Every number quoted in the H3K27me3 passages of manuscript v2.15, beside its recomputed value (section 9)
+path_manuscript_numbers <- file.path(dir_output, "rev2_manuscript_numbers_v2.15.csv")   # EDITED
+
+input_paths <-
+  c(path_list_peak,
+    path_rpkms_gr,
+    path_promoter_positions,
+    path_var_increments_all,
+    path_var_increments_feat,
+    path_promoter_theta,
+    path_txdb_grlist_ba,
+    path_blacklist,
+    path_theta_dir,
+    path_theta_sampled_bins_dir)
+
+missing_inputs <- input_paths[!file.exists(input_paths)]
+
+if (length(missing_inputs) > 0) {
+  stop("Not found (working directory is ", getwd(), "): ",
+       str_c(missing_inputs, collapse = ", "))
+}
+
+walk(c(dir_plots, dir_output, dir_objects), function(d) {
+  if (!dir.exists(d)) {
+    stop("Output directory not found: ", d, " (working directory is ", getwd(), ")")
+  }
+})
+
+# Every table written to the xlsx is added here as its section finishes
+tables_to_write <- list()
+
+# One plot theme for every panel: theme_bw() with the grid removed
+theme_rev2 <-
+  theme_bw() +
+  theme(panel.grid.major = element_blank(),
+        panel.grid.minor = element_blank())
+
+```
+
+# 2. Read inputs
+
+```{r}
+# ─── peaks ────────────────────────────────────────────────────────────────────
+# list_peak[[mark]][["Individual_k_CT"]]: the WASP peak calls (genomation readNarrowPeak
+# or readBroadPeak), canonical chromosomes, plus cell lines and pools.
+list_peak <- readRDS(path_list_peak)
+
+if (!all(vector_marks %in% names(list_peak))) {
+  stop("list_peak lacks marks: ", str_c(setdiff(vector_marks, names(list_peak)), collapse = ", "))
+}
+
+# One row per primary-cell library in list_peak, flagged for QC exclusion.
+# Form: 191 rows (6 marks x 32 samples, less the missing H3K9me3 library); columns mark,
+# sample, individual, celltype, modality, qc_flag, used.
+library_index <-
+  map(vector_marks, function(current_mark) {
+    tibble(mark   = current_mark,
+           sample = names(list_peak[[current_mark]]))
+  }) %>%
+  bind_rows() %>%
+  # keep the 32 primary samples; drop cell lines and pools
+  filter(str_detect(sample, "^Individual_[1-8]_(BC|LP|LC|SC)$")) %>%
+  mutate(individual = str_extract(sample, "^Individual_[1-8]"),
+         celltype   = str_extract(sample, "(BC|LP|LC|SC)$"),
+         modality   = str_c(mark, "_", celltype)) %>%
+  # attach QC status
+  left_join(qc_flagged_libraries, by = join_by(mark, sample)) %>%
+  mutate(used = is.na(qc_flag) | !const_exclude_qc_flagged_libraries)
+
+# Every modality must keep 7 or 8 libraries
+libraries_per_modality <-
+  library_index %>%
+  filter(used) %>%
+  count(modality, name = "n_used")
+
+if (!setequal(libraries_per_modality$modality, vector_modalities) ||
+    any(!libraries_per_modality$n_used %in% c(7, 8))) {
+  stop("Unexpected number of used libraries per modality; inspect libraries_per_modality")
+}
+
+# Every peak set must carry the MACS2 signalValue column used in section 7
+peaks_without_signal <-
+  library_index %>%
+  filter(used) %>%
+  filter(map2_lgl(mark, sample, function(m, s) !"signalValue" %in% names(mcols(list_peak[[m]][[s]]))))
+
+if (nrow(peaks_without_signal) > 0) {
+  stop("Peak sets without a signalValue column: ", str_c(peaks_without_signal$sample, collapse = ", "))
+}
+
+tables_to_write$libraries <-
+  library_index %>%
+  full_join(qc_flagged_libraries, by = join_by(mark, sample, qc_flag)) %>%
+  replace_na(list(used = FALSE)) %>%
+  arrange(factor(mark, levels = const_mark_order), sample)
+
+# ─── expression and gene coordinates ──────────────────────────────────────────
+# ba_rpkms_gr: gene coordinates (biomart) with per-sample RPKMs in columns Individual_k_CT,
+# canonical autosomes.
+ba_rpkms_gr <- readRDS(path_rpkms_gr)
+
+# ba_promoter_positions: tibble of TxDb knownGene promoters (2,000 bp up, 200 bp down),
+# with gene_id = ENSG for the one transcript per gene kept by ba_ensg_enst_key.
+ba_promoter_positions <- readRDS(path_promoter_positions)
+
+expected_rpkm_columns <-
+  c("ensembl_gene_id", "hgnc_symbol",
+    as.vector(outer(str_c("Individual_", 1:8), vector_celltypes, function(i, ct) str_c(i, "_", ct))))
+
+missing_rpkm_columns <- setdiff(expected_rpkm_columns, names(mcols(ba_rpkms_gr)))
+
+if (length(missing_rpkm_columns) > 0) {
+  stop("ba_rpkms_gr lacks columns: ", str_c(missing_rpkm_columns, collapse = ", "))
+}
+
+if (!all(c("seqnames", "start", "end", "gene_id") %in% names(ba_promoter_positions))) {
+  stop("ba_promoter_positions lacks one of seqnames, start, end, gene_id")
+}
+
+# ─── theta ────────────────────────────────────────────────────────────────────
+# Cumulative theta distributions, precomputed in source/bayes_step_4_increments.R.
+# Form: mark, celltype, feature_simplified (all / promoter / enhancer / transcript),
+# threshold (0 to 1 by 0.025), fraction_of_bins_below_threshold (strictly below, among
+# non-blacklisted bins with theta > 0).
+ba_whole_genome_anno_chr_all_var_increments_all      <- readRDS(path_var_increments_all)
+ba_whole_genome_anno_chr_all_var_increments_features <- readRDS(path_var_increments_feat)
+
+# Per-gene promoter theta, without the RPKM > 1 filter applied to the Fig. 2c version.
+# Columns as in ba_promoters_rpkm_bayes_anno_clean_summarized (confirmed in the server check).
+ba_promoters_rpkm_bayes_anno_clean_no_rpkm_filter_summarized <- readRDS(path_promoter_theta)
+
+missing_theta_columns <-
+  setdiff(c("mark", "celltype", "ensembl_gene_id", "gene_prom_mean_theta_raw"),
+          names(ba_promoters_rpkm_bayes_anno_clean_no_rpkm_filter_summarized))
+
+if (length(missing_theta_columns) > 0) {
+  stop("Promoter theta table lacks columns: ", str_c(missing_theta_columns, collapse = ", "))
+}
+
+# ─── blacklist ────────────────────────────────────────────────────────────────
+blacklist_encode <-
+  read_bed(path_blacklist) %>%
+  filter(seqnames %in% const_canonical_autosomes)
+
+# ─── genomic features ─────────────────────────────────────────────────────────
+# txdb_grlist_ba: the named list of reduced feature ranges behind ba_whole_genome_anno
+# (source/setup_txdb_grlist_ba.R); section 4c uses its promoter and enhancer_pellacani sets.
+txdb_grlist_ba <- readRDS(path_txdb_grlist_ba)
+
+if (!all(c("promoter", "enhancer_pellacani") %in% names(txdb_grlist_ba))) {
+  stop("txdb_grlist_ba lacks promoter or enhancer_pellacani")
+}
+
+```
+
+# 3. Gene features and expression
+
+Two gene features: the promoter used throughout the paper (TSS -2,000/+200 bp, one
+transcript per gene) and the gene body (biomart gene coordinates). Expression is
+log2(RPKM + 1), centred within each gene and then corrected for each individual's overall
+offset, so that a library which reads globally high cannot by itself create an apparent
+difference between marked and unmarked individuals.
+
+```{r}
+# ─── expression ───────────────────────────────────────────────────────────────
+# One row per gene x sample, for genes with an RPKM in all eight individuals of the
+# cell type. Form: ~19k genes x 32 samples = ~600k rows.
+expression_long <-
+  ba_rpkms_gr %>%
+  as_tibble() %>%
+  filter(seqnames %in% const_canonical_autosomes) %>%
+  distinct(ensembl_gene_id, .keep_all = TRUE) %>%
+  select(ensembl_gene_id, hgnc_symbol, matches("^Individual_[1-8]_(BC|LP|LC|SC)$")) %>%
+  pivot_longer(matches("^Individual_"), names_to = "sample", values_to = "rpkm") %>%
+  mutate(individual = str_extract(sample, "^Individual_[1-8]"),
+         celltype   = str_extract(sample, "(BC|LP|LC|SC)$")) %>%
+  filter(!is.na(rpkm)) %>%
+  # keep genes measured in all eight individuals of the cell type
+  group_by(celltype, ensembl_gene_id) %>%
+  filter(n() == 8) %>%
+  # gene-level quantities within the cell type
+  mutate(log2_rpkm     = log2(rpkm + const_rpkm_pseudocount),
+         gene_max_rpkm = max(rpkm),
+         gene_centred  = log2_rpkm - mean(log2_rpkm)) %>%
+  ungroup() %>%
+  # each individual's median deviation across expressed genes is its global offset
+  group_by(celltype, individual) %>%
+  mutate(individual_offset = median(gene_centred[gene_max_rpkm >= const_min_rpkm_expressed])) %>%
+  ungroup() %>%
+  # expression used in every coupling test
+  mutate(expr_adj = gene_centred - individual_offset)
+
+# ─── gene bodies ──────────────────────────────────────────────────────────────
+# One range per gene measured in expression_long (ba_rpkms_gr also lists ~44k genes without
+# RPKMs, such as non-coding genes). Form: ~19k ranges, columns ensembl_gene_id, feature.
+gene_bodies <-
+  ba_rpkms_gr %>%
+  as_tibble() %>%
+  filter(seqnames %in% const_canonical_autosomes,
+         ensembl_gene_id %in% expression_long$ensembl_gene_id) %>%
+  # biomart can list one gene under several symbols; keep one row per gene
+  distinct(ensembl_gene_id, .keep_all = TRUE) %>%
+  select(seqnames, start, end, ensembl_gene_id) %>%
+  mutate(feature = "gene_body") %>%
+  as_granges()
+
+# ─── promoters ────────────────────────────────────────────────────────────────
+# One promoter per gene, for genes that also have a gene body above.
+gene_promoters <-
+  ba_promoter_positions %>%
+  as_tibble() %>%
+  # transcripts not chosen by ba_ensg_enst_key carry no gene_id
+  filter(!is.na(gene_id),
+         seqnames %in% const_canonical_autosomes,
+         gene_id %in% gene_bodies$ensembl_gene_id) %>%
+  distinct(gene_id, .keep_all = TRUE) %>%
+  select(seqnames, start, end, ensembl_gene_id = gene_id) %>%
+  mutate(seqnames = as.character(seqnames),
+         start    = pmax(start, 1L),
+         feature  = "promoter") %>%
+  as_granges()
+
+# Both features in one object. Form: ~38k ranges, columns ensembl_gene_id, feature.
+gene_features <-
+  bind_ranges(gene_promoters, gene_bodies) %>%
+  unstrand()
+
+```
+
+# 4. Theta: broad marks, library error rates and the model's confidence
+
+## 4a. H3K27me3 against the two other broad marks
+
+H3K36me3 and H3K9me3 were called with exactly the settings used for H3K27me3 (`--broad`,
+q < 0.05) and passed through the same theta model. If broad calling alone produced the
+excess variability, they should match H3K27me3.
+
+**Reading the result.** H3K27me3 well above H3K36me3 (the closest comparator: broad, gene
+body, same number of libraries) argues that broad calling does not by itself create
+variability. H3K9me3 is a weaker comparator: its heterochromatic, repeat-rich domains are
+hard to map, so a high H3K9me3 value would not by itself favour the technical account.
+
+```{r}
+# Fraction of occupied bins with theta below 0.25, 0.5 and 0.75, per modality and feature.
+# Form: 6 marks x 4 cell types x 4 features = 96 rows.
+theta_variability_by_mark <-
+  bind_rows(ba_whole_genome_anno_chr_all_var_increments_all,
+            ba_whole_genome_anno_chr_all_var_increments_features) %>%
+  mutate(across(c(mark, celltype, feature_simplified), as.character)) %>%
+  # the three thresholds that bound the paper's variability categories
+  filter(near(threshold, 0.25) | near(threshold, 0.5) | near(threshold, 0.75)) %>%
+  mutate(threshold_label =
+           case_when(near(threshold, 0.25) ~ "frac_theta_below_025",
+                     near(threshold, 0.5)  ~ "frac_theta_below_050",
+                     near(threshold, 0.75) ~ "frac_theta_below_075")) %>%
+  select(mark, celltype, feature = feature_simplified, threshold_label, fraction_of_bins_below_threshold) %>%
+  pivot_wider(names_from = threshold_label, values_from = fraction_of_bins_below_threshold) %>%
+  mutate(calling_mode = if_else(mark %in% const_marks_broad, "broadPeak", "narrowPeak")) %>%
+  arrange(factor(feature, levels = c("all", "promoter", "enhancer", "transcript")),
+          factor(mark, levels = const_mark_order),
+          factor(celltype, levels = vector_celltypes))
+
+if (nrow(theta_variability_by_mark) != 96) {
+  stop("Expected 96 rows in theta_variability_by_mark, found ", nrow(theta_variability_by_mark))
+}
+
+tables_to_write$theta_by_mark <- theta_variability_by_mark
+
+# H3K27me3 minus each other mark in the fraction of bins with theta < 0.5, summarised over
+# the four cell types. Form: 4 features x 5 comparison marks = 20 rows.
+theta_h3k27me3_contrasts <-
+  theta_variability_by_mark %>%
+  select(feature, celltype, mark, frac_theta_below_050) %>%
+  pivot_wider(names_from = mark, values_from = frac_theta_below_050) %>%
+  pivot_longer(-c(feature, celltype, H3K27me3), names_to = "comparison_mark", values_to = "comparison_frac") %>%
+  mutate(difference = H3K27me3 - comparison_frac) %>%
+  group_by(feature, comparison_mark) %>%
+  summarize(mean_frac_h3k27me3           = mean(H3K27me3),
+            mean_frac_comparison         = mean(comparison_frac),
+            mean_difference              = mean(difference),
+            min_difference               = min(difference),
+            max_difference               = max(difference),
+            n_celltypes_h3k27me3_higher  = sum(difference > 0),
+            .groups = "drop") %>%
+  arrange(factor(feature, levels = c("all", "promoter", "enhancer", "transcript")),
+          factor(comparison_mark, levels = const_mark_order))
+
+tables_to_write$theta_h3k27me3_contrasts <- theta_h3k27me3_contrasts
+
+# ─── plot ─────────────────────────────────────────────────────────────────────
+const_feature_labels <-
+  c(all        = "genome-wide",
+    promoter   = "promoters",
+    enhancer   = "enhancers",
+    transcript = "gene bodies")
+
+plot_theta_by_mark <-
+  theta_variability_by_mark %>%
+  mutate(mark     = factor(mark, levels = const_mark_order),
+         feature  = factor(const_feature_labels[feature], levels = const_feature_labels),
+         celltype = factor(celltype, levels = vector_celltypes)) %>%
+  ggplot(aes(x = mark, y = frac_theta_below_050, color = celltype)) +
+  # dashed line separates narrowPeak (left) from broadPeak (right) calls
+  geom_vline(xintercept = 3.5, linetype = "dashed", color = "gray60", linewidth = 0.3) +
+  geom_point(position = position_dodge(width = 0.6), size = 1.4) +
+  facet_wrap(vars(feature), nrow = 1) +
+  scale_color_manual(values = vector_celltype_colors) +
+  scale_y_continuous(limits = c(0, 1)) +
+  theme_rev2 +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  labs(x     = NULL,
+       y     = "occupied bins with\nθ < 0.5 (fraction)",                    # plain Greek θ: the PNG font lacks math italic 𝜃
+       color = "cell type")
+
+ggsave(file.path(dir_plots, "rev2_theta_by_mark_v3.png"), plot_theta_by_mark,
+       units = "in", dpi = 600, width = 9, height = 3)
+
+```
+
+## 4b. What the theta model already corrects for: each library's error rates
+
+Jonathan's latent peak model estimated two rates for every library: a false-negative rate
+(the chance that the library misses a marked 50 bp bin) and a false-positive rate (the chance
+that it calls an unmarked one). The final run fitted the model in two stages, both in PyMC3.
+
+1. The two rates were estimated, with flat Beta(1, 1) priors, from 5,000 randomly sampled 50 bp
+   bins per mark and cell type. Only 4-20% of these bins held a peak in any library; the rest
+   were taken as unmarked and informed only the false-positive rates.
+2. With the rates held at their posterior means, theta was estimated once for each presence
+   pattern (which libraries called a peak), with one latent true state per library and a
+   Beta(0.125, 0.125) prior, and assigned to every bin with that pattern. This stage sees only
+   bins with a peak in at least one library, so the script first multiplied each false-positive
+   rate by 5,000 divided by the number of sampled bins with a peak.
+
+Theta is therefore the fraction of libraries in which a bin is truly marked, corrected for each
+library's error rates. A bin missed only by a library with a high miss rate keeps a high theta,
+while a bin missed by a reliable library loses much more.
+
+This section reads the rate estimates from the final run and rebuilds the scaled false-positive
+rates that theta used. It checks that the model used exactly the libraries used here, and that
+each library's false-negative rate tracks how much of the genome its peaks cover. It then works
+out how far library error alone would erode raw recurrence: a region marked in every individual
+is called in every library with probability equal to the product of the libraries' detection
+rates (1 - false-negative rate).
+
+**Reading the result.** If H3K27me3 libraries miss more than active-mark libraries, Reviewer 2
+is right about the libraries, and the answer has to come from what survives the model's
+correction (4c) and from expression (section 5). It also means the raw recurrence comparisons in
+sections 6 and 7, which apply no such correction, are biased against H3K27me3 and should be
+read with `prob_called_in_all_if_universal` beside them.
+
+`theta_error_vs_peak_coverage` should show strongly negative correlations: a library that
+misses more marked bins calls less of the genome. A weak or positive correlation in a modality
+would mean its rates are attached to the wrong libraries, and the per-library labels in this
+section could not be trusted for that modality (theta itself does not depend on the labels).
+
+`theta_variability_vs_error` asks whether the correction is complete. If it were, a
+modality's fraction of variable bins would not rise with its libraries' median false-negative
+rate. A positive correlation means part of the variability still reflects detection, though
+across all six marks it is confounded with the narrow/broad split, hence the broad-only row.
+
+`theta_var_within_mark` removes that confound. It compares the four cell types of each mark,
+so only the libraries' false-negative rates differ, not the mark. A slope near zero means that
+cell types whose libraries miss more are no more variable: theta's correction absorbs the
+libraries' error, and any rise across marks reflects the marks themselves (biology, or a
+technical property of a mark that the library error rates do not capture).
+
+`theta_fnr_paired_tests` tests the first claim, that H3K27me3 libraries miss more. Each
+H3K27me3 library is paired with the H3K27ac (or H3K4me3) library of the same individual and
+cell type, so differences in sample quality cancel. The 28 pairs are pooled over cell types in
+a one-sided Wilcoxon signed-rank test; each individual contributes up to four pairs, so the
+pairs are not fully independent, and the count of pairs per cell type is given beside the test.
+
+The plotted false-positive rates are the scaled ones that theta used, 5 to 26 times the raw
+estimates and largest for the sparse narrow marks. A higher false-positive rate makes the model
+treat a peak called in only one or two libraries as more likely to be noise. The scale factors
+of the three broad marks are close to one another, so the scaling cannot by itself separate
+H3K27me3 from H3K36me3 and H3K9me3.
+
+```{r}
+# ─── per-library error-rate estimates ─────────────────────────────────────────
+# One file per modality, columns parameter, estimate, sample_id (CEMT number). These are the
+# raw posterior means of the first stage, before the false-positive scaling.
+# Form: 2 rows per library (358 rows); columns mark, celltype, modality, parameter, estimate,
+# sample_id.
+theta_error_rate_estimates <-
+  map(vector_modalities, function(current_modality) {
+    current_mark     <- str_extract(current_modality, "^[^_]+")
+    current_celltype <- str_extract(current_modality, "[^_]+$")
+
+    file.path(path_theta_dir,
+              str_c(current_celltype, "_", current_mark, "_sample_specific_parameter_posterior_mean_estimates.csv")) %>%
+      read_csv(show_col_types = FALSE, progress = FALSE) %>%
+      mutate(mark = current_mark, celltype = current_celltype, modality = current_modality, .before = 1)
+  }) %>%
+  bind_rows()
+
+if (!setequal(unique(theta_error_rate_estimates$parameter), c("false_negative_rate", "false_positive_rate"))) {
+  stop("Unexpected parameter names in the theta error-rate files: ",
+       str_c(unique(theta_error_rate_estimates$parameter), collapse = ", "))
+}
+
+# ─── sampled bins behind the error rates ──────────────────────────────────────
+# How many of the 5,000 sampled bins held a peak in at least one library, per modality, and
+# the factor the model script applied to every false-positive rate before computing theta.
+# Form: 24 rows; columns modality, n_sampled_bins_with_peak, false_positive_rate_scale.
+theta_error_sampled_bins <-
+  map(vector_modalities, function(current_modality) {
+    current_mark     <- str_extract(current_modality, "^[^_]+")
+    current_celltype <- str_extract(current_modality, "[^_]+$")
+
+    file.path(path_theta_sampled_bins_dir,
+              str_c(current_celltype, "_Healthy_", current_mark, "_random_",
+                    const_theta_error_sample_size, "_non_zero.csv")) %>%
+      # one row per library at each sampled bin with a peak; only the bin position is needed.
+      # unique_quiet silences the renaming message if pandas wrote an unnamed index column.
+      read_csv(col_select = start_pos, name_repair = "unique_quiet",
+               show_col_types = FALSE, progress = FALSE) %>%
+      summarize(n_sampled_bins_with_peak = n_distinct(start_pos)) %>%
+      mutate(modality = current_modality, .before = 1)
+  }) %>%
+  bind_rows() %>%
+  mutate(false_positive_rate_scale = const_theta_error_sample_size / n_sampled_bins_with_peak)
+
+if (any(theta_error_sampled_bins$n_sampled_bins_with_peak > const_theta_error_sample_size)) {
+  stop("More bins with a peak than bins sampled; inspect theta_error_sampled_bins")
+}
+
+# ─── each library's peak coverage ─────────────────────────────────────────────
+# Number of peaks and Mb covered by each used library's peaks: a measure of how much of its
+# mark the library detected that does not depend on the theta model.
+# Form: one row per used library (179); columns modality, sample, n_peaks, peak_mb.
+library_peak_coverage <-
+  library_index %>%
+  filter(used) %>%
+  mutate(n_peaks = map2_int(mark, sample, function(m, s) length(list_peak[[m]][[s]])),
+         # reduce_ranges() merges any overlapping peaks before their widths are summed
+         peak_mb = map2_dbl(mark, sample, function(m, s) sum(width(reduce_ranges(list_peak[[m]][[s]]))) / 1e6)) %>%
+  select(modality, sample, n_peaks, peak_mb)
+
+# ─── one row per library ──────────────────────────────────────────────────────
+# Form: one row per library in the theta model (179); columns mark, celltype, modality,
+# sample_id, false_positive_rate, false_negative_rate, cemt, sample, individual,
+# n_sampled_bins_with_peak, false_positive_rate_scale, false_positive_rate_used, n_peaks, peak_mb.
+theta_library_error_rates <-
+  theta_error_rate_estimates %>%
+  # one row per library, one column per parameter
+  pivot_wider(names_from = parameter, values_from = estimate) %>%
+  # CEMT number to this notebook's library names (the model script may write 156 or CEMT_156)
+  mutate(cemt = str_c("CEMT_", str_remove(as.character(sample_id), "^CEMT_"))) %>%
+  left_join(cohort_metadata_v2 %>% select(cemt, sample), by = join_by(cemt)) %>%
+  mutate(individual = str_extract(sample, "^Individual_[1-8]")) %>%
+  # the false-positive rate theta actually used: the raw estimate times the modality's scale
+  left_join(theta_error_sampled_bins, by = join_by(modality)) %>%
+  mutate(false_positive_rate_used = false_positive_rate * false_positive_rate_scale) %>%
+  # the library's peak coverage, for the check below
+  left_join(library_peak_coverage, by = join_by(modality, sample))
+
+if (any(is.na(theta_library_error_rates$sample))) {
+  stop("CEMT numbers in the theta error-rate files are missing from cohort_metadata_v2")
+}
+
+# The libraries in the theta model against the libraries used here.
+# Form: one row per library in either set; in_theta_model and used_here flags.
+theta_model_library_check <-
+  full_join(theta_library_error_rates %>%
+              distinct(modality, sample) %>%
+              mutate(in_theta_model = TRUE),
+            library_index %>%
+              filter(used) %>%
+              distinct(modality, sample) %>%
+              mutate(used_here = TRUE),
+            by = join_by(modality, sample)) %>%
+  replace_na(list(in_theta_model = FALSE, used_here = FALSE))
+
+if (any(theta_model_library_check$in_theta_model != theta_model_library_check$used_here)) {
+  if (const_exclude_qc_flagged_libraries) {
+    stop("The libraries used here differ from those in the theta model; inspect theta_model_library_check")
+  }
+  message("Libraries differ from the theta model, as expected with const_exclude_qc_flagged_libraries = FALSE")
+}
+
+tables_to_write$theta_library_error_rates <-
+  theta_library_error_rates %>%
+  select(mark, celltype, sample, cemt, false_negative_rate, false_positive_rate,
+         false_positive_rate_used, n_peaks, peak_mb) %>%
+  arrange(factor(mark, levels = const_mark_order), factor(celltype, levels = vector_celltypes), sample)
+
+# ─── do the false-negative rates track each library's peak coverage? ──────────
+# Spearman correlation across a modality's 7 or 8 libraries; expected strongly negative.
+# Form: 24 rows.
+theta_error_vs_peak_coverage <-
+  theta_library_error_rates %>%
+  group_by(mark, celltype, modality) %>%
+  summarize(n_libraries             = n(),
+            spearman_fnr_vs_peak_mb = cor(false_negative_rate, peak_mb, method = "spearman"),
+            spearman_fnr_vs_n_peaks = cor(false_negative_rate, n_peaks, method = "spearman"),
+            .groups = "drop") %>%
+  arrange(factor(mark, levels = const_mark_order), factor(celltype, levels = vector_celltypes))
+
+tables_to_write$theta_error_vs_peak_coverage <- theta_error_vs_peak_coverage
+
+# ─── per-modality summary ─────────────────────────────────────────────────────
+# expected_fraction_called_if_universal: mean detection rate of the modality's libraries.
+# prob_called_in_all_if_universal: chance that a region marked in every individual is called
+# in every library, the product of the detection rates. Form: 24 rows.
+theta_error_summary <-
+  theta_library_error_rates %>%
+  # the sampled-bin columns are constant within a modality, so grouping on them keeps them
+  group_by(mark, celltype, modality, n_sampled_bins_with_peak, false_positive_rate_scale) %>%
+  summarize(n_libraries                           = n(),
+            median_false_negative_rate            = median(false_negative_rate),
+            min_false_negative_rate               = min(false_negative_rate),
+            max_false_negative_rate               = max(false_negative_rate),
+            median_false_positive_rate            = median(false_positive_rate),
+            median_false_positive_rate_used       = median(false_positive_rate_used),
+            expected_fraction_called_if_universal = mean(1 - false_negative_rate),
+            prob_called_in_all_if_universal       = prod(1 - false_negative_rate),
+            .groups = "drop") %>%
+  arrange(factor(mark, levels = const_mark_order), factor(celltype, levels = vector_celltypes))
+
+tables_to_write$theta_error_summary <- theta_error_summary
+
+# ─── does theta variability still rise with the libraries' miss rate? ─────────
+# If theta's correction for library error were complete, a modality's variability would not
+# depend on how often its libraries miss marked bins. One row per modality: the genome-wide
+# fraction of occupied bins with theta < 0.5 (section 4a) beside the median false-negative
+# rate of its libraries. Form: 24 rows.
+theta_variability_vs_error <-
+  theta_error_summary %>%
+  select(mark, celltype, modality, median_false_negative_rate, prob_called_in_all_if_universal) %>%
+  left_join(theta_variability_by_mark %>%
+              filter(feature == "all") %>%
+              select(mark, celltype, frac_theta_below_050),
+            by = join_by(mark, celltype))
+
+if (any(is.na(theta_variability_vs_error$frac_theta_below_050))) {
+  stop("A modality in theta_error_summary has no genome-wide row in theta_variability_by_mark")
+}
+
+# Spearman correlation across modalities, for all six marks and for the three broad marks
+# alone (where the narrow/broad split cannot drive it). Form: 2 rows.
+theta_variability_vs_error_test <-
+  list("all marks"   = theta_variability_vs_error,
+       "broad marks" = theta_variability_vs_error %>% filter(mark %in% c("H3K36me3", "H3K27me3", "H3K9me3"))) %>%
+  imap(function(tbl, mark_set) {
+    test <- cor.test(tbl$median_false_negative_rate, tbl$frac_theta_below_050,
+                     method = "spearman", exact = FALSE)
+    tibble(mark_set     = mark_set,
+           n_modalities = nrow(tbl),
+           spearman_rho = unname(test$estimate),
+           p_value      = test$p.value)
+  }) %>%
+  bind_rows()
+
+tables_to_write$theta_variability_vs_error <- theta_variability_vs_error_test
+
+# ─── the same relationship within marks ──────────────────────────────────────
+# Holding the mark fixed, does a cell type whose libraries miss more show more variability?
+# Two forms: a linear model with mark as a fixed effect (the slope is the within-mark change in
+# the fraction of bins with theta < 0.5 per unit of median false-negative rate; 24 points,
+# 6 mark intercepts, 17 residual df), and Spearman's rho on values centred within each mark.
+# Form: 1 row.
+theta_var_within_mark_fit <-
+  lm(frac_theta_below_050 ~ median_false_negative_rate + mark, data = theta_variability_vs_error)
+
+theta_var_within_mark_centred <-
+  theta_variability_vs_error %>%
+  # subtract each mark's mean over its four cell types from both quantities
+  group_by(mark) %>%
+  mutate(fnr_centred         = median_false_negative_rate - mean(median_false_negative_rate),
+         variability_centred = frac_theta_below_050 - mean(frac_theta_below_050)) %>%
+  ungroup()
+
+theta_var_within_mark_spearman <-
+  cor.test(theta_var_within_mark_centred$fnr_centred,
+           theta_var_within_mark_centred$variability_centred,
+           method = "spearman", exact = FALSE)
+
+theta_var_within_mark_test <-
+  tibble(n_modalities         = nrow(theta_variability_vs_error),
+         # slope and its 95% CI, per 0.1 of median false-negative rate
+         slope_per_0.1_fnr    = coef(theta_var_within_mark_fit)[["median_false_negative_rate"]] / 10,
+         slope_ci_low         = confint(theta_var_within_mark_fit)["median_false_negative_rate", 1] / 10,
+         slope_ci_high        = confint(theta_var_within_mark_fit)["median_false_negative_rate", 2] / 10,
+         slope_p_value        = summary(theta_var_within_mark_fit)$coefficients["median_false_negative_rate", "Pr(>|t|)"],
+         residual_df          = theta_var_within_mark_fit$df.residual,
+         spearman_rho_centred = unname(theta_var_within_mark_spearman$estimate),
+         spearman_p_centred   = theta_var_within_mark_spearman$p.value)
+
+tables_to_write$theta_var_within_mark <- theta_var_within_mark_test
+
+# ─── do H3K27me3 libraries miss more than active-mark libraries of the same sample? ──
+# Each H3K27me3 library is paired with the library of the other mark from the same individual
+# and cell type. One-sided Wilcoxon signed-rank test (H3K27me3 higher), pooled over cell types.
+# Form: one row per comparison (2); columns comparison, n_pairs, n_h3k27me3_higher, the number
+# of pairs per cell type in which H3K27me3 is higher, median_difference and p_value.
+theta_fnr_pairs <-
+  theta_library_error_rates %>%
+  select(individual, celltype, mark, false_negative_rate) %>%
+  # one row per individual x cell type, one column per mark
+  pivot_wider(names_from = mark, values_from = false_negative_rate)
+
+theta_fnr_paired_tests <-
+  map(c("H3K27ac", "H3K4me3"), function(other_mark) {
+    current_pairs <-
+      theta_fnr_pairs %>%
+      # samples with a used library for both marks
+      filter(!is.na(H3K27me3), !is.na(.data[[other_mark]])) %>%
+      mutate(difference = H3K27me3 - .data[[other_mark]])
+
+    current_test <-
+      wilcox.test(current_pairs$H3K27me3, current_pairs[[other_mark]],
+                  paired = TRUE, alternative = "greater", exact = FALSE)
+
+    # e.g. "LC 6/7; LP 7/7; BC 4/7; SC 6/7"
+    current_by_celltype <-
+      current_pairs %>%
+      mutate(celltype = factor(celltype, levels = vector_celltypes)) %>%
+      group_by(celltype) %>%
+      summarize(label = str_c(celltype[1], " ", sum(difference > 0), "/", n()), .groups = "drop") %>%
+      pull(label) %>%
+      str_c(collapse = "; ")
+
+    tibble(comparison                    = str_c("H3K27me3 vs ", other_mark),
+           n_pairs                       = nrow(current_pairs),
+           n_h3k27me3_higher             = sum(current_pairs$difference > 0),
+           h3k27me3_higher_by_celltype   = current_by_celltype,
+           median_difference             = median(current_pairs$difference),
+           p_value                       = current_test$p.value)
+  }) %>%
+  bind_rows()
+
+tables_to_write$theta_fnr_paired_tests <- theta_fnr_paired_tests
+
+# ─── plot ─────────────────────────────────────────────────────────────────────
+# One point per library; the two rates sit on very different scales, so each has its own
+# panel. The false-positive panel shows the scaled rates that theta used.
+plot_theta_error_rates <-
+  theta_library_error_rates %>%
+  select(mark, celltype, sample, false_negative_rate, false_positive_rate_used) %>%
+  pivot_longer(c(false_negative_rate, false_positive_rate_used), names_to = "parameter", values_to = "estimate") %>%
+  mutate(parameter = factor(if_else(parameter == "false_negative_rate",
+                                    "false-negative rate",
+                                    "false-positive rate (as used for θ)"),
+                            levels = c("false-negative rate", "false-positive rate (as used for θ)")),
+         mark      = factor(mark, levels = const_mark_order),
+         celltype  = factor(celltype, levels = vector_celltypes)) %>%
+  ggplot(aes(x = mark, y = estimate, color = celltype)) +
+  geom_vline(xintercept = 3.5, linetype = "dashed", color = "gray60", linewidth = 0.3) +
+  geom_point(position = position_jitterdodge(jitter.width = 0.15, dodge.width = 0.7, seed = const_seed),
+             size = 0.9) +
+  facet_wrap(vars(parameter), nrow = 1, scales = "free_y") +
+  scale_color_manual(values = vector_celltype_colors) +
+  scale_y_continuous(limits = c(0, NA)) +
+  theme_rev2 +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  labs(x     = NULL,
+       y     = "per-library rate\n(θ model estimate)",                       # plain Greek θ
+       color = "cell type")
+
+ggsave(file.path(dir_plots, "rev2_theta_error_rates_v3.png"), plot_theta_error_rates,
+       units = "in", dpi = 600, width = 9, height = 3)
+
+# ─── plot: variability against the libraries' miss rate ──────────────────────
+# One point per modality (24): the median false-negative rate of its libraries against the
+# genome-wide fraction of its occupied bins with theta < 0.5. The panel's top-left corner gives
+# Spearman's rho across all 24 modalities and within marks (mark-centred values).
+# Two lines, e.g. "all marks: ρ = 0.74, p = 3e-05" and "within marks: ρ = 0.28, p = 0.19"
+variability_vs_error_label <-
+  str_c(sprintf("all marks: ρ = %.2f, p = %.0e",
+                theta_variability_vs_error_test$spearman_rho[theta_variability_vs_error_test$mark_set == "all marks"],
+                theta_variability_vs_error_test$p_value[theta_variability_vs_error_test$mark_set == "all marks"]),
+        sprintf("within marks: ρ = %.2f, p = %.2f",
+                theta_var_within_mark_test$spearman_rho_centred,
+                theta_var_within_mark_test$spearman_p_centred),
+        sep = "\n")
+
+plot_variability_vs_error <-
+  theta_variability_vs_error %>%
+  mutate(mark = factor(mark, levels = const_mark_order)) %>%
+  ggplot(aes(x = median_false_negative_rate, y = frac_theta_below_050, color = mark)) +
+  geom_point(size = 1.8) +
+  # size 2.5 mm is about 7 pt
+  annotate("text", x = -Inf, y = Inf, hjust = -0.05, vjust = 1.2, size = 2.5, lineheight = 0.9,
+           label = variability_vs_error_label) +
+  scale_color_manual(values = vector_mark_colors) +
+  scale_x_continuous(limits = c(0, NA)) +
+  # y runs to 1 so that the correlation label in the top corner clears the highest points
+  scale_y_continuous(limits = c(0, 1)) +
+  theme_rev2 +
+  labs(x     = "median false-negative rate",
+       y     = "occupied bins with\nθ < 0.5 (fraction)",
+       color = "mark")
+
+ggsave(file.path(dir_plots, "rev2_theta_variability_vs_error_v3.png"), plot_variability_vs_error,
+       units = "in", dpi = 600, width = 4.5, height = 3.2)
+
+```
+
+## 4c. How confident is the model that variable bins are variable?
+
+Each theta table also gives, for every 50 bp bin, a 95% posterior interval for theta
+(columns 4 and 5). Because the model already discounts each library's miss rate, the upper end
+of that interval says how high theta could plausibly be once library error is allowed for. A
+bin whose upper bound sits below 0.75 (the paper's threshold for consistent) is one the model is
+confident is not present in all individuals. This section counts such bins per modality,
+genome-wide and in the promoter and enhancer sets of Fig. 2.
+Columns 4 and 5 are the 2.5% and 97.5% posterior quantiles of theta, and column 6 the number of
+libraries, as written by Jonathan's `scripts/mammary_opt_bayesian_prob_table_maker.R` from the
+`lower_quantile_FEM` and `upper_quantile_FEM` outputs of the fixed-error-rate model.
+
+Each presence pattern entered the model once, as one observation per library, so each interval
+rests on 7 or 8 observations and is wide for a mixed pattern. The quantiles come from five
+chains of 3,000 draws, less the first 500 of each. The test is therefore strict, and the share
+it reports is a lower bound on the bins the model places below full occupancy. The prior,
+Beta(0.125, 0.125), is worth a quarter of one observation and pulls theta toward 0 and 1, so a
+pattern near the 0.75 threshold is nudged toward consistent; the prior works against this test.
+
+Two tables check what drives this count. `theta_confidence_by_calls` splits each modality's
+occupied bins by how many of its libraries call a peak there (`n_called`), counted from the
+same peak sets used everywhere else in this notebook. With high false-negative rates, a bin
+missed by several libraries could still be marked in all of them, so the upper bound stays
+high unless very few libraries call the bin: the criterion is stricter where libraries miss
+more. The observed shares are the measure to read. For comparison only, the `expected_*`
+columns give the interval the second stage of the model would produce for a bin called by
+`n_called` libraries if every library had the modality's median error rates. Error rates differ
+widely between the libraries of a modality, and which libraries miss a bin matters, so these
+columns can misjudge which bins meet the criterion (v7 found they do, for several H3K27me3
+modalities). `n_called = 0` should hold no bins; if it does, the peak sets here differ from
+those the model read.
+
+**Reading the result.** If a large share of H3K27me3's occupied bins is confidently below the
+consistent threshold, and that share is at least as large as for the other marks, H3K27me3's
+excess variability survives the model's own allowance for its libraries' higher miss rates. A
+small share would mean the model cannot tell much of H3K27me3's apparent variability from
+library error. The model assumes a library misses marked bins at the same rate everywhere, so
+loci that are harder to detect than average are not covered here; sections 7 and 8 test those.
+`frac_theta_below_050` should match `theta_by_mark` closely and serves as a check that the
+tables were read as intended.
+
+```{r, eval = const_run_theta_ci_section}
+# ─── read the probability tables ──────────────────────────────────────────────
+# Runtime: roughly 10-40 min on const_theta_ci_workers workers. Each worker reads one
+# modality's 22 autosome tables and keeps only counts. Cached to disk; on a re-run, the
+# readRDS line below can replace this block.
+# Form: one row per modality x chromosome x feature x number of calling libraries (about
+# 24 x 22 x 3 x 8 = 12,700 rows).
+
+# The promoter and enhancer sets of Fig. 2, passed to the workers on their own
+theta_ci_feature_ranges <-
+  list(promoter = txdb_grlist_ba$promoter,
+       enhancer = txdb_grlist_ba$enhancer_pellacani)
+
+# The used libraries' peaks of each modality, one GRangesList element per library, so that
+# countOverlaps() can count how many libraries call each bin. Each worker receives only its
+# modality's element (future_map2 splits .y with .x).
+# Form: named list of 24 GRangesLists of 7 or 8 elements.
+theta_ci_peaks_by_modality <-
+  map(set_names(vector_modalities), function(current_modality) {
+    current_samples <-
+      library_index %>%
+      filter(modality == current_modality, used) %>%
+      pull(sample)
+
+    GRangesList(list_peak[[str_extract(current_modality, "^[^_]+")]][current_samples])
+  })
+
+plan(multisession, workers = const_theta_ci_workers)
+
+theta_ci_counts <-
+  future_map2(vector_modalities, theta_ci_peaks_by_modality[vector_modalities],
+              function(current_modality, current_peaks) {
+    current_mark     <- str_extract(current_modality, "^[^_]+")
+    current_celltype <- str_extract(current_modality, "[^_]+$")
+
+    map(const_theta_chromosomes, function(current_chromosome) {
+      # occupied, non-blacklisted bins of one chromosome, with theta's posterior interval
+      current_bins <-
+        file.path(path_theta_dir,
+                  str_c("bayes_prob_table_", current_celltype, "_Healthy_", current_mark, "_", current_chromosome, ".gz")) %>%
+        read_csv(col_select = 1:6, show_col_types = FALSE, progress = FALSE) %>%
+        # columns by position, because their names carry the mark (e.g. h3k27me3_bayes_mean)
+        rename(seqnames = 1, bin_start = 2, theta = 3, theta_lower = 4, theta_upper = 5, n_libraries = 6) %>%
+        # theta = 0 marks bins where no library called a peak
+        filter(theta > 0) %>%
+        # bins are 0-based [bin_start, bin_start + 50), i.e. 1-based bin_start + 1 to bin_start + 50
+        mutate(start = bin_start + 1,
+               end   = bin_start + 50) %>%
+        select(-bin_start) %>%
+        as_granges() %>%
+        filter_by_non_overlaps(blacklist_encode)
+
+      # flag promoter and enhancer bins (S4 assignment: one overlap test each, no joins)
+      mcols(current_bins)$promoter <- overlapsAny(current_bins, theta_ci_feature_ranges$promoter)
+      mcols(current_bins)$enhancer <- overlapsAny(current_bins, theta_ci_feature_ranges$enhancer)
+
+      # number of libraries whose peaks touch the bin: countOverlaps() against a GRangesList
+      # counts list elements (libraries), not individual peaks
+      mcols(current_bins)$n_called <- countOverlaps(current_bins, current_peaks)
+
+      # counts per feature: every occupied bin ("all"), then promoter and enhancer bins
+      current_bins %>%
+        as_tibble() %>%
+        mutate(all = TRUE) %>%
+        pivot_longer(c(all, promoter, enhancer), names_to = "feature", values_to = "in_feature") %>%
+        filter(in_feature) %>%
+        group_by(feature, n_called) %>%
+        summarize(n_bins                                = n(),
+                  n_theta_below_050                     = sum(theta < 0.5),
+                  n_upper_below_consistent              = sum(theta_upper < const_theta_consistent_threshold),
+                  n_variable_and_upper_below_consistent = sum(theta < 0.5 & theta_upper < const_theta_consistent_threshold),
+                  n_lower_above_consistent              = sum(theta_lower > const_theta_consistent_threshold),
+                  min_n_libraries                       = min(n_libraries),
+                  max_n_libraries                       = max(n_libraries),
+                  .groups = "drop") %>%
+        mutate(chromosome = current_chromosome)
+    }) %>%
+      bind_rows() %>%
+      mutate(mark = current_mark, celltype = current_celltype, modality = current_modality, .before = 1)
+  }, .options = furrr_options(seed = TRUE,
+                              packages = c("plyranges", "GenomicRanges", "dplyr", "tidyr", "readr", "purrr", "stringr"))) %>%
+  bind_rows()
+
+saveRDS(theta_ci_counts, path_theta_ci_cache)
+# theta_ci_counts <- readRDS(path_theta_ci_cache)
+
+# ─── per modality and feature ─────────────────────────────────────────────────
+# frac_confidently_below_consistent: share of occupied bins whose upper bound is < 0.75.
+# frac_variable_bins_confident: among bins with theta < 0.5, the share whose upper bound is < 0.75.
+# frac_confidently_consistent: share whose lower bound is > 0.75.
+# Form: 24 modalities x 3 features = 72 rows.
+theta_confidence <-
+  theta_ci_counts %>%
+  group_by(mark, celltype, modality, feature) %>%
+  summarize(across(c(n_bins, n_theta_below_050, n_upper_below_consistent,
+                     n_variable_and_upper_below_consistent, n_lower_above_consistent), sum),
+            min_n_libraries = min(min_n_libraries),
+            max_n_libraries = max(max_n_libraries),
+            .groups = "drop") %>%
+  mutate(frac_theta_below_050              = n_theta_below_050 / n_bins,
+         frac_confidently_below_consistent = n_upper_below_consistent / n_bins,
+         frac_variable_bins_confident      = n_variable_and_upper_below_consistent / n_theta_below_050,
+         frac_confidently_consistent       = n_lower_above_consistent / n_bins) %>%
+  left_join(libraries_per_modality, by = join_by(modality)) %>%
+  arrange(factor(feature, levels = c("all", "promoter", "enhancer")),
+          factor(mark, levels = const_mark_order),
+          factor(celltype, levels = vector_celltypes))
+
+# The library count in the tables must match the libraries used here
+if (const_exclude_qc_flagged_libraries &&
+    any(theta_confidence$max_n_libraries != theta_confidence$n_used)) {
+  stop("Library counts in the theta tables differ from n_used; inspect theta_confidence")
+}
+
+tables_to_write$theta_confidence <- theta_confidence
+
+# ─── expected interval for a bin called by n of a modality's libraries ────────
+# The second stage of the model for one presence pattern, with every library at the
+# modality's median error rates: P(peak | theta) = theta (1 - FNR) + (1 - theta) FPR, with the
+# scaled false-positive rate the model used, and a Beta(0.125, 0.125) prior. The posterior is
+# integrated over const_theta_grid_cells cells of [0, 1]: each cell's exact prior mass times
+# the likelihood at the cell's midpoint.
+theta_grid_edges <- seq(0, 1, length.out = const_theta_grid_cells + 1)
+theta_grid_mids  <- (head(theta_grid_edges, -1) + tail(theta_grid_edges, -1)) / 2
+theta_grid_prior <- diff(pbeta(theta_grid_edges, const_theta_prior_shape, const_theta_prior_shape))
+
+# Form: one row per modality x number of calling libraries (1 to 7 or 8): 180 rows.
+theta_interval_expected_by_calls <-
+  theta_error_summary %>%
+  select(modality, median_false_negative_rate, median_false_positive_rate_used) %>%
+  left_join(libraries_per_modality, by = join_by(modality)) %>%
+  # one row for each possible number of libraries calling the bin
+  mutate(n_called = map(n_used, seq_len)) %>%
+  unnest(n_called) %>%
+  mutate(expected = pmap(list(n_called, n_used, median_false_negative_rate, median_false_positive_rate_used),
+                         function(k, n, fnr, fpr) {
+                           # probability that one library calls the bin, at each theta
+                           p_peak    <- theta_grid_mids * (1 - fnr) + (1 - theta_grid_mids) * fpr
+                           # k libraries call it and n - k do not; logs avoid underflow
+                           log_post  <- log(theta_grid_prior) + k * log(p_peak) + (n - k) * log1p(-p_peak)
+                           posterior <- exp(log_post - max(log_post))
+                           posterior <- posterior / sum(posterior)
+                           cdf       <- cumsum(posterior)
+                           tibble(expected_theta_mean = sum(theta_grid_mids * posterior),
+                                  expected_lower      = theta_grid_mids[which(cdf >= 0.025)[1]],
+                                  expected_upper      = theta_grid_mids[which(cdf >= 0.975)[1]])
+                         })) %>%
+  unnest(expected) %>%
+  mutate(expected_upper_below_consistent = expected_upper < const_theta_consistent_threshold) %>%
+  select(modality, n_called, expected_theta_mean, expected_lower, expected_upper, expected_upper_below_consistent)
+
+# ─── observed: occupied bins by the number of libraries calling them ──────────
+# Genome-wide bins only. frac_of_occupied: share of the modality's occupied bins called by
+# n_called libraries; frac_upper_below_consistent: share of those whose upper bound is < 0.75.
+# Form: one row per modality x n_called present in the data (about 190 rows).
+theta_confidence_by_calls <-
+  theta_ci_counts %>%
+  filter(feature == "all") %>%
+  group_by(mark, celltype, modality, n_called) %>%
+  summarize(across(c(n_bins, n_theta_below_050, n_upper_below_consistent), sum), .groups = "drop") %>%
+  group_by(modality) %>%
+  mutate(frac_of_occupied = n_bins / sum(n_bins)) %>%
+  ungroup() %>%
+  mutate(frac_upper_below_consistent = n_upper_below_consistent / n_bins,
+         frac_theta_below_050        = n_theta_below_050 / n_bins) %>%
+  # the model's expectation at the modality's median error rates
+  left_join(theta_interval_expected_by_calls, by = join_by(modality, n_called)) %>%
+  arrange(factor(mark, levels = const_mark_order), factor(celltype, levels = vector_celltypes), n_called)
+
+# Occupied bins that no library here calls would mean the peak sets differ from the model's
+if (any(theta_confidence_by_calls$n_called == 0)) {
+  message("Some occupied bins are called by no library here; inspect theta_confidence_by_calls (n_called = 0)")
+}
+
+tables_to_write$theta_confidence_by_calls <- theta_confidence_by_calls
+
+# ─── plot ─────────────────────────────────────────────────────────────────────
+plot_theta_confidence <-
+  theta_confidence %>%
+  mutate(mark     = factor(mark, levels = const_mark_order),
+         feature  = factor(const_feature_labels[feature], levels = const_feature_labels[c("all", "promoter", "enhancer")]),
+         celltype = factor(celltype, levels = vector_celltypes)) %>%
+  ggplot(aes(x = mark, y = frac_confidently_below_consistent, color = celltype)) +
+  geom_vline(xintercept = 3.5, linetype = "dashed", color = "gray60", linewidth = 0.3) +
+  geom_point(position = position_dodge(width = 0.6), size = 1.4) +
+  facet_wrap(vars(feature), nrow = 1) +
+  scale_color_manual(values = vector_celltype_colors) +
+  scale_y_continuous(limits = c(0, 1)) +
+  theme_rev2 +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  labs(x     = NULL,
+       y     = "occupied bins with θ's 97.5%\nbound < 0.75 (fraction)",       # plain Greek θ
+       color = "cell type")
+
+ggsave(file.path(dir_plots, "rev2_theta_confidence_v3.png"), plot_theta_confidence,
+       units = "in", dpi = 600, width = 9, height = 3)
+
+```
+
+# 5. Expression coupling: does a variable H3K27me3 call track the same individual's expression?
+
+For each gene, cell type and mark, individuals are split into those whose library marks the
+feature and those whose library does not. The gene's expression difference
+(marked minus unmarked, log2 RPKM after the corrections in section 3) is averaged over the
+genes that are expressed and variably marked, and the median over genes is the test
+statistic.
+
+The null distribution comes from reassigning the RNA-seq libraries to individuals in every
+possible order (8! = 40,320 orderings, or 7! = 5,040 where one ChIP library was excluded).
+Each reassignment moves an individual's whole expression profile, so correlation between
+genes is preserved and genes are not treated as independent. The p-value is exact.
+
+In the plots, the gray bar of each test spans the null's one-sided 5% critical values: the
+k-th smallest and the k-th largest of the null medians, with k = ceiling(0.05 x n!). A point
+below the bar has p_lower < 0.05 and a point above it has p_upper < 0.05, so a point beyond
+its bar in the expected direction is exactly a test with p < 0.05.
+
+**Reading the result.** A technical H3K27me3 call is a coin flip with respect to the
+individual's expression, so its median difference falls inside the null. A biological call
+gives a negative difference outside the null, while H3K4me3, H3K27ac and H3K36me3 give
+positive ones. The strata ask whether the coupling survives in the genes that matter most
+for Reviewer 2: those whose promoter H3K27me3 the theta model classes as variable, and those
+marked in only a minority of individuals (where missed calls would most likely hide).
+
+```{r}
+# ─── library coverage of each gene feature ────────────────────────────────────
+# Runtime: a few minutes. Covered bp of every gene feature in every used library of the
+# four coupling marks. Form: ~124 libraries x ~38k gene features = ~4.7M rows; columns
+# mark, sample, ensembl_gene_id, feature, feature_width, covered_bp.
+coupling_libraries <-
+  library_index %>%
+  filter(used, mark %in% const_coupling_analyses$mark)
+
+gene_feature_coverage <-
+  map(seq_len(nrow(coupling_libraries)), function(i) {
+    current_mark   <- coupling_libraries$mark[i]
+    current_sample <- coupling_libraries$sample[i]
+
+    # this library's peaks: autosomal, with any overlapping peaks merged
+    current_peaks <-
+      list_peak[[current_mark]][[current_sample]] %>%
+      filter(seqnames %in% const_canonical_autosomes) %>%
+      reduce_ranges()
+
+    # bp of each gene feature covered by those peaks (features without overlap are absent)
+    current_covered <-
+      join_overlap_intersect(gene_features, current_peaks) %>%
+      as_tibble() %>%
+      group_by(ensembl_gene_id, feature) %>%
+      summarize(covered_bp = sum(width), .groups = "drop")
+
+    # every gene feature, with 0 bp where no peak overlaps
+    gene_features %>%
+      as_tibble() %>%
+      select(ensembl_gene_id, feature, feature_width = width) %>%
+      left_join(current_covered, by = join_by(ensembl_gene_id, feature)) %>%
+      replace_na(list(covered_bp = 0L)) %>%
+      mutate(mark = current_mark, sample = current_sample, .before = 1)
+  }) %>%
+  bind_rows()
+
+# ─── master table: presence calls joined to expression ───────────────────────
+# One row per analysis x library x gene, with three presence calls and the same
+# individual's expression. Form: ~2.9M rows.
+coupling_master <-
+  const_coupling_analyses %>%
+  # attach every library's coverage of the analysis' feature
+  inner_join(gene_feature_coverage, by = join_by(mark, feature), relationship = "one-to-many") %>%
+  left_join(library_index %>% select(mark, sample, individual, celltype), by = join_by(mark, sample)) %>%
+  # presence calls under the three rules
+  mutate(covered_frac            = pmin(covered_bp / feature_width, 1),
+         present_any_overlap     = covered_bp > 0,
+         present_quarter_covered = covered_bp > 0 & covered_frac >= const_presence_min_frac[["quarter_covered"]],
+         present_half_covered    = covered_bp > 0 & covered_frac >= const_presence_min_frac[["half_covered"]]) %>%
+  # attach the same individual's expression of the gene in the same cell type
+  inner_join(expression_long %>% select(celltype, individual, ensembl_gene_id, hgnc_symbol, rpkm, gene_max_rpkm, expr_adj),
+             by = join_by(celltype, individual, ensembl_gene_id))
+
+# ─── per-gene expression difference ──────────────────────────────────────────
+# One row per analysis x cell type x rule x gene. delta_expr = mean expr_adj in marked
+# individuals minus mean in unmarked ones (NaN when either group is empty).
+# Form: ~5 x 4 x 3 x 19k = ~1.1M rows.
+coupling_gene_level <-
+  coupling_master %>%
+  pivot_longer(starts_with("present_"), names_to = "rule", names_prefix = "present_", values_to = "present") %>%
+  group_by(analysis, mark, feature, expected_sign, celltype, rule, ensembl_gene_id, hgnc_symbol) %>%
+  summarize(n_available        = n(),
+            n_marked           = sum(present),
+            gene_max_rpkm      = first(gene_max_rpkm),
+            mean_expr_marked   = mean(expr_adj[present]),
+            mean_expr_unmarked = mean(expr_adj[!present]),
+            .groups = "drop") %>%
+  mutate(delta_expr      = mean_expr_marked - mean_expr_unmarked,
+         fraction_marked = n_marked / n_available)
+
+# Genes that can be tested: expressed in at least one individual, and marked in at least
+# one but not all available individuals. Each gene also gets its two strata.
+coupling_eligible <-
+  coupling_gene_level %>%
+  filter(gene_max_rpkm >= const_min_rpkm_expressed,
+         n_marked >= 1,
+         n_marked <= n_available - 1) %>%
+  mutate(fraction_marked_group =
+           case_when(fraction_marked <= 0.25 ~ const_fraction_marked_levels[1],
+                     fraction_marked >= 0.75 ~ const_fraction_marked_levels[3],
+                     TRUE                    ~ const_fraction_marked_levels[2])) %>%
+  # promoter theta of the same mark and cell type (defined for promoter analyses only)
+  left_join(ba_promoters_rpkm_bayes_anno_clean_no_rpkm_filter_summarized %>%
+              mutate(across(c(mark, celltype), as.character)) %>%
+              select(mark, celltype, ensembl_gene_id, promoter_theta = gene_prom_mean_theta_raw),
+            by = join_by(mark, celltype, ensembl_gene_id)) %>%
+  mutate(promoter_theta = if_else(feature == "promoter", promoter_theta, NA_real_),
+         theta_stratum =
+           case_when(is.na(promoter_theta)  ~ NA_character_,
+                     promoter_theta == 0    ~ const_theta_strata_levels[1],
+                     promoter_theta <= 0.5  ~ const_theta_strata_levels[2],
+                     promoter_theta <= 0.75 ~ const_theta_strata_levels[3],
+                     TRUE                   ~ const_theta_strata_levels[4]))
+
+# Each gene listed once per stratum it belongs to: "all" under every rule, then the two
+# stratifications under the primary rule only.
+coupling_gene_strata <-
+  bind_rows(
+    coupling_eligible %>%
+      mutate(stratum_type = "all", stratum = "all"),
+    coupling_eligible %>%
+      filter(rule == const_rule_genes_primary) %>%
+      mutate(stratum_type = "fraction_of_individuals_marked", stratum = fraction_marked_group),
+    coupling_eligible %>%
+      filter(rule == const_rule_genes_primary, !is.na(theta_stratum)) %>%
+      mutate(stratum_type = "promoter_theta", stratum = theta_stratum)
+  )
+
+# One row per test to run
+coupling_test_specs <-
+  coupling_gene_strata %>%
+  distinct(analysis, expected_sign, celltype, rule, stratum_type, stratum)
+
+# ─── exhaustive permutations ─────────────────────────────────────────────────
+# All orderings of n individuals, for each n that occurs (7 where a library was excluded,
+# otherwise 8). Form: named list of integer matrices, 5,040 x 7 and 40,320 x 8.
+permutations_by_n <-
+  map(sort(unique(coupling_eligible$n_available)), function(n) {
+    current_permutations <- DescTools::Permn(seq_len(n))
+    if (!identical(dim(current_permutations), c(as.integer(factorial(n)), as.integer(n)))) {
+      stop("DescTools::Permn returned an unexpected shape for n = ", n)
+    }
+    current_permutations
+  }) %>%
+  set_names(as.character(sort(unique(coupling_eligible$n_available))))
+
+# Median over genes of (mean expression in marked individuals - mean in unmarked ones),
+# for each ordering of the RNA-seq libraries. Matrix arithmetic is used because a tidy
+# version would rebuild a tibble 40,320 times per test.
+permute_median_delta <- function(presence_matrix, expression_matrix, permutation_matrix) {
+  # presence_matrix:    genes x individuals, 1 = marked, 0 = unmarked
+  # expression_matrix:  genes x individuals, expr_adj, same column order
+  # permutation_matrix: orderings x individuals; row b reassigns RNA-seq columns
+  n_marked   <- rowSums(presence_matrix)
+  n_unmarked <- rowSums(1 - presence_matrix)
+
+  map_dbl(seq_len(nrow(permutation_matrix)), function(b) {
+    reassigned_expression <- expression_matrix[, permutation_matrix[b, ], drop = FALSE]
+    delta <-
+      rowSums(presence_matrix * reassigned_expression) / n_marked -
+      rowSums((1 - presence_matrix) * reassigned_expression) / n_unmarked
+    median(delta)
+  })
+}
+
+# ─── run the tests ────────────────────────────────────────────────────────────
+# Runtime: roughly 5-15 s per test with 40,320 orderings, ~170 tests: 20-40 min in all.
+# Form: one row per test; observed statistic, null quantiles, exact p-values.
+coupling_tests <-
+  map(seq_len(nrow(coupling_test_specs)), function(i) {
+    current_spec <- coupling_test_specs %>% slice(i)
+
+    # genes in this test
+    current_genes <-
+      coupling_gene_strata %>%
+      semi_join(current_spec, by = join_by(analysis, celltype, rule, stratum_type, stratum)) %>%
+      pull(ensembl_gene_id)
+
+    # presence (under this test's rule) and expression for those genes, one row per library
+    current_long <-
+      coupling_master %>%
+      filter(analysis == current_spec$analysis,
+             celltype == current_spec$celltype,
+             ensembl_gene_id %in% current_genes) %>%
+      mutate(present = as.integer(.data[[str_c("present_", current_spec$rule)]])) %>%
+      select(ensembl_gene_id, individual, present, expr_adj)
+
+    current_individuals <- sort(unique(current_long$individual))
+
+    # genes x individuals matrices, identical row and column order
+    presence_matrix <-
+      current_long %>%
+      select(ensembl_gene_id, individual, present) %>%
+      pivot_wider(names_from = individual, values_from = present) %>%
+      arrange(ensembl_gene_id) %>%
+      column_to_rownames("ensembl_gene_id") %>%
+      select(all_of(current_individuals)) %>%
+      as.matrix()
+
+    expression_matrix <-
+      current_long %>%
+      select(ensembl_gene_id, individual, expr_adj) %>%
+      pivot_wider(names_from = individual, values_from = expr_adj) %>%
+      arrange(ensembl_gene_id) %>%
+      column_to_rownames("ensembl_gene_id") %>%
+      select(all_of(current_individuals)) %>%
+      as.matrix()
+
+    current_permutations <- permutations_by_n[[as.character(length(current_individuals))]]
+
+    # observed statistic: the identity ordering
+    observed_median <-
+      permute_median_delta(presence_matrix, expression_matrix,
+                           matrix(seq_along(current_individuals), nrow = 1))
+
+    # per-gene observed differences, for the descriptive columns
+    observed_delta <-
+      rowSums(presence_matrix * expression_matrix) / rowSums(presence_matrix) -
+      rowSums((1 - presence_matrix) * expression_matrix) / rowSums(1 - presence_matrix)
+
+    null_medians <- permute_median_delta(presence_matrix, expression_matrix, current_permutations)
+
+    # One-sided 5% critical values of the exact null, the ends of the plots' gray bars: the
+    # k-th smallest and the k-th largest null medians, k = ceiling(0.05 x n!) (252 of 5,040;
+    # 2,016 of 40,320). An observed median below the first has p_lower < 0.05; one above the
+    # second has p_upper < 0.05.
+    n_critical <- ceiling(0.05 * length(null_medians))                               # NEW
+
+    # exact p-values; the identity ordering is part of the null, so p >= 1 / n!
+    p_lower <- mean(null_medians <= observed_median + 1e-12)
+    p_upper <- mean(null_medians >= observed_median - 1e-12)
+
+    current_spec %>%
+      mutate(n_genes                = nrow(presence_matrix),
+             n_individuals          = length(current_individuals),
+             n_orderings            = nrow(current_permutations),
+             median_delta_observed  = observed_median,
+             mean_delta_observed    = mean(observed_delta),
+             frac_genes_negative    = mean(observed_delta < 0),
+             null_median_q025       = unname(quantile(null_medians, 0.025)),
+             null_median_q975       = unname(quantile(null_medians, 0.975)),
+             null_median_q05        = sort(null_medians)[n_critical],                         # NEW
+             null_median_q95        = sort(null_medians, decreasing = TRUE)[n_critical],      # NEW
+             p_lower                = p_lower,
+             p_upper                = p_upper,
+             p_two_sided            = min(1, 2 * min(p_lower, p_upper)),
+             p_expected_direction   = if_else(expected_sign < 0, p_lower, p_upper))
+  }) %>%
+  bind_rows() %>%
+  mutate(analysis = factor(analysis, levels = const_coupling_analyses$analysis),
+         celltype = factor(celltype, levels = vector_celltypes)) %>%
+  arrange(stratum_type, analysis, rule, celltype, stratum)
+
+tables_to_write$coupling_tests <- coupling_tests
+
+# Per-gene differences behind the primary tests (primary rule, all eligible genes)
+tables_to_write$coupling_gene_level <-
+  coupling_eligible %>%
+  filter(rule == const_rule_genes_primary) %>%
+  select(analysis, celltype, ensembl_gene_id, hgnc_symbol, n_available, n_marked,
+         gene_max_rpkm, mean_expr_marked, mean_expr_unmarked, delta_expr,
+         fraction_marked_group, promoter_theta, theta_stratum) %>%
+  arrange(factor(analysis, levels = const_coupling_analyses$analysis), celltype, delta_expr)
+
+# ─── plots ────────────────────────────────────────────────────────────────────
+# Observed median difference (cell-type colour) over the permutation null's one-sided 5%
+# critical values (gray bar), primary rule, all eligible genes. A point beyond its bar in the
+# expected direction has p < 0.05 in that direction.
+plot_coupling_overview <-
+  coupling_tests %>%
+  filter(stratum_type == "all", rule == const_rule_genes_primary) %>%
+  ggplot(aes(x = celltype, y = median_delta_observed)) +
+  geom_hline(yintercept = 0, color = "gray50", linewidth = 0.3) +
+  geom_linerange(aes(ymin = null_median_q05, ymax = null_median_q95), color = "gray80", linewidth = 2.5) +   # EDITED
+  geom_point(aes(color = celltype), size = 1.8) +
+  facet_wrap(vars(analysis), nrow = 1, labeller = label_wrap_gen(width = 12)) +
+  scale_color_manual(values = vector_celltype_colors) +
+  theme_rev2 +
+  labs(x     = NULL,
+       y     = "median difference in\nlog2(RPKM + 1),\nmarked − unmarked",
+       color = "cell type")
+
+ggsave(file.path(dir_plots, "rev2_coupling_overview_v3.png"), plot_coupling_overview,   # EDITED
+       units = "in", dpi = 600, width = 9, height = 3)
+
+# The same, for promoter analyses, split by the promoter's theta category
+plot_coupling_by_theta <-
+  coupling_tests %>%
+  filter(stratum_type == "promoter_theta") %>%
+  mutate(stratum = factor(stratum, levels = const_theta_strata_levels)) %>%
+  ggplot(aes(x = stratum, y = median_delta_observed, group = celltype)) +
+  geom_hline(yintercept = 0, color = "gray50", linewidth = 0.3) +
+  geom_linerange(aes(ymin = null_median_q05, ymax = null_median_q95),                          # EDITED
+                 color = "gray80", linewidth = 2, position = position_dodge(width = 0.6)) +
+  geom_point(aes(color = celltype), size = 1.6, position = position_dodge(width = 0.6)) +
+  facet_wrap(vars(analysis), nrow = 1, labeller = label_wrap_gen(width = 12)) +
+  scale_color_manual(values = vector_celltype_colors) +
+  theme_rev2 +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1)) +
+  scale_x_discrete(labels = theta_strata_display) +                          # θ ≤ 0.5 rather than theta <= 0.5
+  labs(x     = "promoter θ category",                                      # plain Greek θ
+       y     = "expression difference,\nmarked - unmarked (log2 RPKM)",
+       color = "cell type")
+
+ggsave(file.path(dir_plots, "rev2_coupling_by_theta_v4.png"), plot_coupling_by_theta,   # EDITED
+       units = "in", dpi = 600, width = 9, height = 3.5)
+
+```
+
+# 6. Unit-level recurrence: is the excess an artefact of scoring 50 bp bins?
+
+A broad domain can be called whole in one library and in fragments, or with shifted
+boundaries, in another. Scored bin by bin, that looks like variability; scored as a domain,
+it does not. Here every modality's peaks are merged across its used libraries into units
+(the union, minus blacklist overlaps), and each library is asked whether its peaks touch
+each unit at all (the primary rule) or cover a quarter or half of it.
+
+**Reading the result.** If H3K27me3's units are still called in every individual less often
+than those of the other marks, and in particular less often than H3K36me3's, the excess is
+not produced by fragmentation or boundary jitter. H3K27me3 and H3K36me3 both have seven
+libraries per cell type, so they face the same "called in all" bar. Raw recurrence applies no
+correction for library error, though: if section 4b shows that H3K27me3 libraries miss more, part
+of any gap here is that, and `prob_called_in_all_if_universal` in `theta_error_summary` gives
+the scale of it.
+
+```{r}
+# ─── units and per-library coverage ──────────────────────────────────────────
+# Runtime: several minutes. For each modality: units (union of the used libraries' peaks,
+# merged, blacklist-filtered) and, for every library, the bp of each unit its peaks cover
+# and the strongest MACS2 signalValue among those peaks.
+unit_tables <-
+  map(vector_modalities, function(current_modality) {
+    current_libraries <- library_index %>% filter(modality == current_modality, used)
+    current_mark      <- unique(current_libraries$mark)
+
+    # each used library's peaks: autosomal; overlapping peaks merged, keeping the strongest signal
+    current_peaks <-
+      map(current_libraries$sample, function(current_sample) {
+        list_peak[[current_mark]][[current_sample]] %>%
+          filter(seqnames %in% const_canonical_autosomes) %>%
+          reduce_ranges(signal = max(signalValue))
+      }) %>%
+      set_names(current_libraries$sample)
+
+    # units: the union of all libraries' peaks, with units touching the blacklist dropped
+    current_units <-
+      current_peaks %>%
+      bind_ranges() %>%
+      reduce_ranges() %>%
+      filter_by_non_overlaps(blacklist_encode) %>%
+      mutate(unit_id = seq_along(start))
+
+    # every library's coverage of every unit it touches (units it misses are absent)
+    current_presence <-
+      imap(current_peaks, function(current_library_peaks, current_sample) {
+        join_overlap_intersect(current_units, current_library_peaks) %>%
+          as_tibble() %>%
+          group_by(unit_id) %>%
+          summarize(covered_bp     = sum(width),
+                    library_signal = max(signal),
+                    .groups = "drop") %>%
+          mutate(sample = current_sample)
+      }) %>%
+      bind_rows() %>%
+      mutate(modality = current_modality, .before = 1)
+
+    list(units    = current_units %>%
+                      as_tibble() %>%
+                      mutate(seqnames = as.character(seqnames), modality = current_modality, .before = 1) %>%
+                      select(modality, unit_id, seqnames, start, end, width),
+         presence = current_presence)
+  }) %>%
+  set_names(vector_modalities)
+
+# Unit coordinates. Form: one row per unit, all modalities (~4M rows).
+unit_coordinates <-
+  map(unit_tables, function(x) x$units) %>%
+  bind_rows()
+
+# Library-unit pairs where the library's peaks touch the unit; absent pairs are not stored.
+# Form: modality, unit_id, sample, covered_bp, library_signal, covered_frac (~15-20M rows).
+unit_presence_long <-
+  map(unit_tables, function(x) x$presence) %>%
+  bind_rows() %>%
+  left_join(unit_coordinates %>% select(modality, unit_id, width), by = join_by(modality, unit_id)) %>%
+  mutate(covered_frac = pmin(covered_bp / width, 1)) %>%
+  select(-width)
+
+# ─── master table: one row per unit ──────────────────────────────────────────
+# k_* = number of used libraries calling the unit under each rule; unit_signal = median,
+# over the libraries that touch the unit, of each library's strongest signalValue there;
+# median_covered_frac = median fraction of the unit those libraries cover.
+unit_master <-
+  unit_presence_long %>%
+  group_by(modality, unit_id) %>%
+  summarize(k_any_overlap     = n(),
+            k_quarter_covered = sum(covered_frac >= const_presence_min_frac[["quarter_covered"]]),
+            k_half_covered    = sum(covered_frac >= const_presence_min_frac[["half_covered"]]),
+            unit_signal       = median(library_signal),
+            median_covered_frac = median(covered_frac),
+            .groups = "drop") %>%
+  right_join(unit_coordinates, by = join_by(modality, unit_id)) %>%
+  replace_na(list(k_any_overlap = 0L, k_quarter_covered = 0L, k_half_covered = 0L)) %>%
+  left_join(libraries_per_modality %>% rename(n_available = n_used), by = join_by(modality)) %>%
+  mutate(mark     = str_extract(modality, "^[^_]+"),
+         celltype = str_extract(modality, "[^_]+$"),
+         .after = modality)
+
+# ─── recurrence per modality ─────────────────────────────────────────────────
+# Form: 24 modalities x 3 rules = 72 rows.
+unit_recurrence <-
+  unit_master %>%
+  pivot_longer(c(k_any_overlap, k_quarter_covered, k_half_covered),
+               names_to = "rule", names_prefix = "k_", values_to = "k") %>%
+  group_by(mark, celltype, modality, rule, n_available) %>%
+  summarize(n_units                      = n(),
+            total_mb                     = sum(width) / 1e6,
+            median_unit_width            = median(width),
+            frac_units_in_all            = mean(k == n_available),
+            frac_units_in_one            = mean(k == 1),
+            frac_units_in_none           = mean(k == 0),
+            mean_fraction_of_individuals = mean(k / n_available),
+            frac_bp_in_all               = sum(width[k == n_available]) / sum(width),
+            frac_bp_in_one               = sum(width[k == 1]) / sum(width),
+            .groups = "drop") %>%
+  mutate(calling_mode = if_else(mark %in% const_marks_broad, "broadPeak", "narrowPeak")) %>%
+  arrange(rule, factor(mark, levels = const_mark_order), factor(celltype, levels = vector_celltypes))
+
+tables_to_write$unit_recurrence <- unit_recurrence
+
+# ─── plot ─────────────────────────────────────────────────────────────────────
+plot_unit_recurrence_by_mark <-
+  unit_recurrence %>%
+  filter(rule == const_rule_units_primary) %>%
+  mutate(mark     = factor(mark, levels = const_mark_order),
+         celltype = factor(celltype, levels = vector_celltypes)) %>%
+  ggplot(aes(x = mark, y = frac_units_in_all, color = celltype)) +
+  geom_vline(xintercept = 3.5, linetype = "dashed", color = "gray60", linewidth = 0.3) +
+  geom_point(position = position_dodge(width = 0.6), size = 1.4) +
+  scale_color_manual(values = vector_celltype_colors) +
+  scale_y_continuous(limits = c(0, NA)) +
+  theme_rev2 +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  labs(x     = NULL,
+       y     = "peak units called in\nevery individual (fraction)",
+       color = "cell type")
+
+ggsave(file.path(dir_plots, "rev2_unit_recurrence_by_mark_v2.png"), plot_unit_recurrence_by_mark,
+       units = "in", dpi = 600, width = 4.5, height = 3)
+
+```
+
+# 7. Signal-matched recurrence: is the excess confined to weak domains?
+
+If H3K27me3 absences were missed calls, they would concentrate in weakly enriched units,
+near the calling threshold. Two comparisons follow. The first bins each modality's units by
+its own signal deciles. MACS2 reports different quantities for narrow peaks (fold enrichment
+at the summit) and broad peaks (fold enrichment over the region), so deciles are taken within
+each modality rather than on a shared scale. The second compares only the three broad marks,
+whose signalValue is the same quantity, within signal bins shared across them; the logistic
+model gives the odds that a unit is called in every individual, for H3K27me3 and H3K9me3
+relative to H3K36me3, with and without adjustment for log2 signal.
+
+**Reading the result.** If H3K27me3's strongest units are called in every individual about
+as often as other marks' strongest units, and the H3K27me3-versus-H3K36me3 odds ratio moves
+to 1 after signal adjustment, weak signal explains the excess (technical). If the gap holds in
+the top deciles and at matched enrichment, it does not. As in section 6, library miss rates
+(section 4b) act on every decile, so a gap that persists at the top could still partly reflect
+them.
+
+```{r}
+# ─── within-modality signal deciles ──────────────────────────────────────────
+# Form: 24 modalities x 10 deciles = 240 rows.
+unit_recurrence_by_decile <-
+  unit_master %>%
+  group_by(modality) %>%
+  mutate(signal_decile = ntile(unit_signal, const_n_signal_bins)) %>%
+  group_by(mark, celltype, modality, n_available, signal_decile) %>%
+  summarize(n_units                      = n(),
+            median_signal                = median(unit_signal),
+            frac_units_in_all            = mean(k_any_overlap == n_available),
+            mean_fraction_of_individuals = mean(k_any_overlap / n_available),
+            .groups = "drop") %>%
+  arrange(factor(mark, levels = const_mark_order), factor(celltype, levels = vector_celltypes), signal_decile)
+
+tables_to_write$unit_recurrence_by_decile <- unit_recurrence_by_decile
+
+# ─── broad marks within shared signal bins ───────────────────────────────────
+# Bins are deciles of the pooled broad-mark units within each cell type, so the three marks
+# are compared over the same signal ranges.
+broad_units_matched <-
+  unit_master %>%
+  filter(mark %in% const_marks_broad) %>%
+  group_by(celltype) %>%
+  mutate(pooled_signal_bin = ntile(unit_signal, const_n_signal_bins)) %>%
+  ungroup() %>%
+  mutate(in_all = k_any_overlap == n_available)
+
+# Form: 3 marks x 4 cell types x 10 bins = 120 rows.
+broad_matched_signal <-
+  broad_units_matched %>%
+  group_by(celltype, pooled_signal_bin) %>%
+  # signal range of the bin, shared by the three marks
+  mutate(bin_signal_min = min(unit_signal),
+         bin_signal_max = max(unit_signal)) %>%
+  group_by(mark, celltype, n_available, pooled_signal_bin, bin_signal_min, bin_signal_max) %>%
+  summarize(n_units           = n(),
+            median_signal     = median(unit_signal),
+            frac_units_in_all = mean(in_all),
+            .groups = "drop") %>%
+  arrange(factor(celltype, levels = vector_celltypes), pooled_signal_bin, factor(mark, levels = const_marks_broad))
+
+tables_to_write$broad_matched_signal <- broad_matched_signal
+
+# Logistic models per cell type: called in every individual ~ mark (+ log2 signal).
+# Odds ratios with Wald 95% intervals; H3K36me3 is the reference level.
+broad_matched_glm <-
+  broad_units_matched %>%
+  mutate(mark = factor(mark, levels = c("H3K36me3", "H3K27me3", "H3K9me3"))) %>%
+  group_by(celltype) %>%
+  group_modify(function(current_units, current_key) {
+    bind_rows(
+      glm(in_all ~ mark, family = binomial, data = current_units) %>%
+        broom::tidy() %>%
+        mutate(model = "unadjusted"),
+      glm(in_all ~ mark + log2(unit_signal), family = binomial, data = current_units) %>%
+        broom::tidy() %>%
+        mutate(model = "adjusted for log2 signal")
+    )
+  }) %>%
+  ungroup() %>%
+  filter(str_detect(term, "^mark")) %>%
+  mutate(comparison     = str_c(str_remove(term, "^mark"), " vs H3K36me3"),
+         odds_ratio     = exp(estimate),
+         odds_ratio_low = exp(estimate - 1.96 * std.error),
+         odds_ratio_high = exp(estimate + 1.96 * std.error)) %>%
+  select(celltype, model, comparison, odds_ratio, odds_ratio_low, odds_ratio_high, p.value) %>%
+  arrange(factor(celltype, levels = vector_celltypes), comparison, model)
+
+tables_to_write$broad_matched_glm <- broad_matched_glm
+
+# ─── plots ────────────────────────────────────────────────────────────────────
+plot_signal_deciles <-
+  unit_recurrence_by_decile %>%
+  mutate(mark     = factor(mark, levels = const_mark_order),
+         celltype = factor(celltype, levels = vector_celltypes)) %>%
+  ggplot(aes(x = signal_decile, y = frac_units_in_all, color = mark)) +
+  geom_line(linewidth = 0.5) +
+  geom_point(size = 1) +
+  facet_wrap(vars(celltype), nrow = 1) +
+  scale_color_manual(values = vector_mark_colors) +
+  scale_x_continuous(breaks = c(1, 5, 10)) +
+  scale_y_continuous(limits = c(0, 1)) +
+  theme_rev2 +
+  labs(x     = "signal decile within modality (1 = weakest)",
+       y     = "units called in every\nindividual (fraction)",
+       color = "mark")
+
+ggsave(file.path(dir_plots, "rev2_recurrence_by_signal_decile_v2.png"), plot_signal_deciles,
+       units = "in", dpi = 600, width = 9, height = 3)
+
+plot_broad_matched <-
+  broad_matched_signal %>%
+  mutate(mark     = factor(mark, levels = const_marks_broad),
+         celltype = factor(celltype, levels = vector_celltypes)) %>%
+  ggplot(aes(x = pooled_signal_bin, y = frac_units_in_all, color = mark)) +
+  geom_line(linewidth = 0.5) +
+  geom_point(size = 1) +
+  facet_wrap(vars(celltype), nrow = 1) +
+  scale_color_manual(values = vector_mark_colors[const_marks_broad]) +
+  scale_x_continuous(breaks = c(1, 5, 10)) +
+  scale_y_continuous(limits = c(0, 1)) +
+  theme_rev2 +
+  labs(x     = "shared broad-mark signal decile (1 = weakest)",
+       y     = "units called in every\nindividual (fraction)",
+       color = "mark")
+
+ggsave(file.path(dir_plots, "rev2_broad_marks_matched_signal_v1.png"), plot_broad_matched,
+       units = "in", dpi = 600, width = 9, height = 3)
+
+```
+
+# 8. Fig. S6 and tables
+
+Fig. S6 of manuscript v2.15 makes the H3K27me3 argument in four panels: (a) H3K27me3 libraries
+miss more marked regions than the H3K27ac and H3K4me3 libraries of the same samples; (b) after
+the model corrects for those misses, it still rules out stable marking for about half of the
+occupied H3K27me3 bins; (c) variability rises with the libraries' miss rate across marks but
+not within them; (d) individuals with an H3K27me3 peak express the gene less than individuals
+without one, and the same test gives the opposite sign for the active marks (section 5).
+
+The panels are drawn at the size they will print on a US Letter page (8.5 × 11 in), so they
+are placed at 100% in PowerPoint and need no scaling. The figure block is 7.5 in wide (0.5 in
+side margins) and 7.2 in tall, which leaves about 3 in for the title and legend. Panels a and d
+take the full width; b (3.4 in) and c (4.1 in) share the middle row. At this size theme_bw()'s smallest text, the
+8.8 pt tick labels, prints at 8.8 pt. Each panel keeps its own legend on the right. Each panel
+is saved as its own PNG with no panel letter; the letters are added in PowerPoint. The other
+plots of sections 4–7 are still saved on their own.
+
+```{r}
+# ─── Fig. S6: page layout (in) ────────────────────────────────────────────────
+# Width and height of each panel as placed on the page: a full-width row, b and c side by side,
+# then d full width. 7.5 in is a US Letter page less 0.5 in side margins.
+# c is wider than b so that its two-line correlation label fits beside its legend
+const_fig_s6_widths  <- c(a = 7.5, b = 3.4,  c = 4.1,  d = 7.5)
+const_fig_s6_heights <- c(a = 2.3, b = 2.5,  c = 2.5,  d = 2.4)
+
+# ─── panel a: each library's false-negative rate ─────────────────────────────
+# The false-negative half of plot_theta_error_rates (section 4b), on its own, with a boxplot
+# behind each mark x cell type column of points. Boxes and points share one dodge width, so
+# each box sits under its own cell type's points.
+# Form: one point per library in the theta model (179); 24 boxes of 7 or 8 libraries.
+fig_s6_a <-
+  theta_library_error_rates %>%
+  mutate(mark     = factor(mark, levels = const_mark_order),
+         celltype = factor(celltype, levels = vector_celltypes)) %>%
+  ggplot(aes(x = mark, y = false_negative_rate)) +
+  # dashed line between the narrow and the broad marks
+  geom_vline(xintercept = 3.5, linetype = "dashed", color = "gray60", linewidth = 0.3) +
+  # black outline, no fill; outliers are hidden because every library is drawn as a point
+  geom_boxplot(aes(group = interaction(mark, celltype)),
+               position = position_dodge(width = 0.8), width = 0.7,
+               fill = NA, color = "black", linewidth = 0.3, outlier.shape = NA) +
+  geom_point(aes(color = celltype),
+             position = position_jitterdodge(jitter.width = 0.15, dodge.width = 0.8, seed = const_seed),
+             size = 0.9) +
+  scale_color_manual(values = vector_celltype_colors) +
+  scale_y_continuous(limits = c(0, NA)) +
+  guides(color = guide_legend(override.aes = list(size = 1.8))) +
+  theme_rev2 +
+  # full width leaves room for horizontal mark names
+  theme(legend.position = "right") +
+  labs(x     = NULL,
+       y     = "false-negative rate\n(per library, θ model)",
+       color = "cell type")
+
+ggsave(file.path(dir_plots, "rev2_fig_s6_a_false_negative_rates_v3.png"), fig_s6_a,
+       units = "in", dpi = 600, width = const_fig_s6_widths[["a"]], height = const_fig_s6_heights[["a"]])
+
+# ─── panel c: variability against the libraries' miss rate (section 4b) ──────
+# plot_variability_vs_error with its legend on the right, one mark per row
+fig_s6_c <-
+  plot_variability_vs_error +
+  theme(legend.position = "right")
+
+ggsave(file.path(dir_plots, "rev2_fig_s6_c_variability_vs_error_v3.png"), fig_s6_c,
+       units = "in", dpi = 600, width = const_fig_s6_widths[["c"]], height = const_fig_s6_heights[["c"]])
+
+# ─── panel d: expression coupling of the peak calls (section 5) ──────────────
+# plot_coupling_overview with its legend on the right: for each analysis and cell type, the
+# median expression difference between individuals whose library marks the feature and those
+# whose library does not (primary presence rule, all eligible genes), over the permutation
+# null's one-sided 5% critical values (gray bar). At full width its five facets keep their cell
+# type labels.
+# Form: 20 points (5 analyses x 4 cell types).
+fig_s6_d <-
+  plot_coupling_overview +
+  guides(color = guide_legend(override.aes = list(size = 1.8))) +
+  theme(legend.position = "right")
+
+ggsave(file.path(dir_plots, "rev2_fig_s6_d_expression_coupling_v2.png"), fig_s6_d,   # EDITED
+       units = "in", dpi = 600, width = const_fig_s6_widths[["d"]], height = const_fig_s6_heights[["d"]])
+
+# Panels in figure order; b joins below when section 4c ran
+fig_s6_panels <- list(a = fig_s6_a, c = fig_s6_c, d = fig_s6_d)
+
+# ─── panel b: the model's confidence, genome-wide (section 4c) ───────────────
+# The genome-wide facet of plot_theta_confidence, on its own. Form: one point per modality (24).
+if (const_run_theta_ci_section) {
+  fig_s6_b <-
+    theta_confidence %>%
+    filter(feature == "all") %>%
+    mutate(mark     = factor(mark, levels = const_mark_order),
+           celltype = factor(celltype, levels = vector_celltypes)) %>%
+    ggplot(aes(x = mark, y = frac_confidently_below_consistent, color = celltype)) +
+    geom_vline(xintercept = 3.5, linetype = "dashed", color = "gray60", linewidth = 0.3) +
+    geom_point(position = position_dodge(width = 0.6), size = 1.4) +
+    scale_color_manual(values = vector_celltype_colors) +
+    scale_y_continuous(limits = c(0, 1)) +
+    guides(color = guide_legend(override.aes = list(size = 1.8))) +
+    theme_rev2 +
+    # half width: mark names are angled so that they do not overlap
+    theme(axis.text.x     = element_text(angle = 45, hjust = 1),
+          legend.position = "right") +
+    labs(x     = NULL,
+         y     = "occupied bins with\nθ's 97.5% bound\n< 0.75 (fraction)",
+         color = "cell type")
+
+  ggsave(file.path(dir_plots, "rev2_fig_s6_b_theta_confidence_v3.png"), fig_s6_b,
+         units = "in", dpi = 600, width = const_fig_s6_widths[["b"]], height = const_fig_s6_heights[["b"]])
+
+  fig_s6_panels$b <- fig_s6_b
+}
+
+# ─── composite at page size, without letters, to check the layout ────────────
+# Panels in the order a, b, c, d (whichever exist), each with its own legend.
+fig_s6_order <- intersect(c("a", "b", "c", "d"), names(fig_s6_panels))
+
+# Switch on which panels exist: with all four, the design string puts a on the top row,
+# b and c side by side, and d on the bottom row, at the heights set above; with fewer, the
+# panels are stacked at their own heights.
+if (identical(fig_s6_order, c("a", "b", "c", "d"))) {
+  # two grid columns sized as b and c; a and d span both
+  fig_s6_layout <- plot_layout(design  = "AA\nBC\nDD",
+                               widths  = const_fig_s6_widths[c("b", "c")],
+                               heights = const_fig_s6_heights[c("a", "b", "d")])
+} else {
+  fig_s6_layout <- plot_layout(ncol = 1, heights = const_fig_s6_heights[fig_s6_order])
+}
+
+# In the middle row, patchwork lines up the axis labels of b and c, so c's x-axis label would
+# drop to the level of b's angled mark names. free(type = "label") keeps each panel's labels
+# against its own axis while the panels stay aligned; it needs patchwork 1.3.0 or later.
+if (packageVersion("patchwork") >= "1.3.0" && "c" %in% fig_s6_order) {
+  fig_s6_panels$c <- free(fig_s6_panels$c, type = "label", side = "b")
+} else {
+  message("patchwork < 1.3.0: panel c's x-axis label sits low in the composite only")
+}
+
+fig_s6_composite <-
+  wrap_plots(fig_s6_panels[fig_s6_order]) +
+  fig_s6_layout
+
+# page height: one row per distinct height step (a, b/c, d), else the stacked heights
+fig_s6_composite_height <-
+  if (identical(fig_s6_order, c("a", "b", "c", "d"))) sum(const_fig_s6_heights[c("a", "b", "d")]) else sum(const_fig_s6_heights[fig_s6_order])
+
+ggsave(file.path(dir_plots, "rev2_fig_s6_composite_v4.png"), fig_s6_composite,   # EDITED
+       units = "in", dpi = 600, width = const_fig_s6_widths[["a"]], height = fig_s6_composite_height)
+
+# ─── tables ───────────────────────────────────────────────────────────────────
+# Factors are written as text
+write_xlsx(map(tables_to_write, function(tbl) mutate(tbl, across(where(is.factor), as.character))),
+           path_tables_out)
+
+message("Wrote ", path_tables_out, " with sheets: ", str_c(names(tables_to_write), collapse = ", "))
+
+# ─── manuscript additional file: the reported sheets, with a README ──────────
+# Additional file 7 (Table S6) of manuscript v2.15. Only the analyses reported in the paper.
+additional_file_sheets <-
+  c("libraries",
+    "theta_by_mark",
+    "theta_library_error_rates",
+    "theta_error_vs_peak_coverage",
+    "theta_error_summary",
+    "theta_fnr_paired_tests",
+    "theta_variability_vs_error",
+    "theta_var_within_mark",
+    "theta_confidence",
+    "theta_confidence_by_calls",
+    "coupling_tests")
+
+if (!all(additional_file_sheets %in% names(tables_to_write))) {
+  stop("Sheets missing from tables_to_write: ",
+       str_c(setdiff(additional_file_sheets, names(tables_to_write)), collapse = ", "))
+}
+
+# One row per sheet, in the order the sheets appear. Form: 11 rows; columns sheet, content.
+additional_file_readme <-
+  tribble(
+    ~sheet,                          ~content,
+    "libraries",                     "Every primary-cell ChIP-seq library; used = included in the Bayesian model (12 libraries failed quality control and one H3K9me3 library is missing)",
+    "theta_by_mark",                 "Fraction of occupied 50 bp bins (theta > 0) with theta below 0.25, 0.5 and 0.75, per mark, cell type and genomic feature",
+    "theta_library_error_rates",     "Per-library false-negative and false-positive rates from the first stage of the model; false_positive_rate_used is the rate divided by the fraction of sampled bins with a peak, as used to estimate theta; n_peaks and peak_mb give the library's peak count and territory",
+    "theta_error_vs_peak_coverage",  "Spearman correlation between false-negative rate and peak territory (or peak count) across the libraries of each mark and cell type",
+    "theta_error_summary",           "Error rates per mark and cell type; prob_called_in_all_if_universal is the probability that a region marked in every individual is called in every library",
+    "theta_fnr_paired_tests",        "H3K27me3 false-negative rates against those of the H3K27ac or H3K4me3 library of the same individual and cell type: number of pairs, pairs in which H3K27me3 is higher (overall and per cell type), median difference and one-sided Wilcoxon signed-rank p-value",
+    "theta_variability_vs_error",    "Spearman correlation, across mark and cell type combinations, between the fraction of occupied bins with theta < 0.5 and the median false-negative rate of the libraries",
+    "theta_var_within_mark",         "The same relationship within marks: slope (per 0.1 of median false-negative rate) of a linear model with mark as a fixed effect, with its 95% CI and p-value, and Spearman correlation of values centred within each mark",
+    "theta_confidence",              "Occupied bins whose 95% credible interval of theta lies entirely below 0.75 (upper bound) or above 0.75 (lower bound), per mark, cell type and feature",
+    "theta_confidence_by_calls",     "Genome-wide occupied bins split by the number of libraries calling them (n_called): their share of occupied bins, the share whose 95% credible interval lies below 0.75, and, for comparison only, the interval the model's second stage would give for that number of calls if every library had the modality's median error rates (expected_ columns; error rates differ widely between libraries, so the observed shares are the reliable measure)",
+    "coupling_tests",                "Expression difference (log2(RPKM + 1), centered for each gene) between individuals whose library has a peak over a gene feature and those whose library does not: median over genes, permutation null quantiles (2.5th and 97.5th percentiles; null_median_q05 and null_median_q95 are the one-sided 5% critical values, the ends of the gray bars in Fig. S6d) and exact one-sided p-values, per mark, cell type, presence rule and stratum")   # EDITED
+
+write_xlsx(c(list(README = additional_file_readme),
+             map(tables_to_write[additional_file_sheets],
+                 function(tbl) mutate(tbl, across(where(is.factor), as.character)))),
+           path_additional_file)
+
+```
+
+# 9. Numbers quoted in manuscript v2.15
+
+Every number quoted in the H3K27me3 passages of manuscript v2.15 (the Results paragraphs on
+detection errors and expression coupling, the sensitivity Methods and the Fig. S6 caption),
+beside the value recomputed from this run's tables. `quoted` is the number as printed (minus
+signs as "-"); `computed` is this run's value. For a number, `matches` is TRUE when the computed
+value, rounded as the quote is (to its decimal places, or to two significant digits for
+numbers quoted as x.x × 10^-n), equals the quote. For a statement, `matches` is the logical
+test described in `quantity`. Rows for section 4c appear only when it ran. The table is
+written to `output/rev2_manuscript_numbers_v2.15.csv`; any FALSE is a number to correct in the
+manuscript or a calculation to revisit. In v2.14 the coupling paragraph rests on the peak calls
+alone: the pileup-based numbers of v2.13 are gone, and the call-based results for H3K27me3 over
+gene bodies and for the active marks take their place. v2.15 changes no number; one row checks
+that each gray bar of Fig. S6d agrees with its test, as its caption states.
+
+```{r}
+# ─── helper: one quoted number against its recomputed value ───────────────────
+# Returns one row. quoted is text ("0.026", "23", "1.7e-04"); computed is a number.
+check_quoted <- function(passage, quantity, quoted, computed) {
+  if (str_detect(quoted, "e")) {
+    # quoted as x.x × 10^-n: compare two significant digits
+    computed_rounded <- signif(computed, 2)
+  } else {
+    # quoted with d decimal places (none for counts and percentages)
+    quoted_decimals  <- if (str_detect(quoted, "\\.")) nchar(str_extract(quoted, "(?<=\\.)\\d+")) else 0
+    computed_rounded <- round(computed, quoted_decimals)
+  }
+  tibble(passage  = passage,
+         quantity = quantity,
+         quoted   = quoted,
+         computed = format(signif(computed, 4), scientific = abs(computed) < 1e-3 & computed != 0),
+         matches  = abs(computed_rounded - as.numeric(quoted)) < 1e-9)
+}
+
+# ─── helper: one quoted statement against a logical test ──────────────────────
+check_statement <- function(passage, quantity, quoted, computed, holds) {
+  tibble(passage = passage, quantity = quantity, quoted = quoted, computed = computed, matches = holds)
+}
+
+# ─── Results: detection errors ────────────────────────────────────────────────
+# Values each claim rests on, pulled from the tables of section 4b
+paired_vs_h3k27ac <- theta_fnr_paired_tests %>% filter(comparison == "H3K27me3 vs H3K27ac")
+paired_vs_h3k4me3 <- theta_fnr_paired_tests %>% filter(comparison == "H3K27me3 vs H3K4me3")
+across_marks      <- theta_variability_vs_error_test %>% filter(mark_set == "all marks")
+
+# fraction of occupied bins with theta < 0.5, one row per modality (24)
+variability_by_modality <- theta_variability_vs_error %>% select(mark, celltype, frac_theta_below_050)
+h3k27me3_lp_variability    <- variability_by_modality %>% filter(mark == "H3K27me3", celltype == "LP") %>% pull(frac_theta_below_050)
+h3k27me3_other_variability <- variability_by_modality %>% filter(mark == "H3K27me3", celltype != "LP") %>% pull(frac_theta_below_050)
+h3k27me3_variability       <- variability_by_modality %>% filter(mark == "H3K27me3") %>% pull(frac_theta_below_050)
+h3k36me3_variability       <- variability_by_modality %>% filter(mark == "H3K36me3") %>% pull(frac_theta_below_050)
+
+# median false-negative rate over all libraries of each mark, highest first (6 rows)
+fnr_by_mark <-
+  theta_library_error_rates %>%
+  group_by(mark) %>%
+  summarize(median_false_negative_rate = median(false_negative_rate), .groups = "drop") %>%
+  arrange(desc(median_false_negative_rate))
+
+numbers_detection <-
+  bind_rows(
+    check_quoted("Results: detection errors", "pairs with a higher H3K27me3 false-negative rate, vs H3K27ac", "23", paired_vs_h3k27ac$n_h3k27me3_higher),
+    check_quoted("Results: detection errors", "pairs, vs H3K27ac", "28", paired_vs_h3k27ac$n_pairs),
+    check_quoted("Results: detection errors", "one-sided signed-rank p, vs H3K27ac", "1.7e-04", paired_vs_h3k27ac$p_value),
+    check_quoted("Results: detection errors", "pairs with a higher H3K27me3 false-negative rate, vs H3K4me3", "19", paired_vs_h3k4me3$n_h3k27me3_higher),
+    check_quoted("Results: detection errors", "pairs, vs H3K4me3", "28", paired_vs_h3k4me3$n_pairs),
+    check_quoted("Results: detection errors", "one-sided signed-rank p, vs H3K4me3", "0.004", paired_vs_h3k4me3$p_value),
+    check_quoted("Results: detection errors", "Spearman rho, variability vs median false-negative rate, all 24 modalities", "0.74", across_marks$spearman_rho),
+    check_quoted("Results: detection errors", "p, all 24 modalities", "3.2e-05", across_marks$p_value),
+    check_quoted("Results: detection errors", "Spearman rho within marks (mark-centred values)", "0.28", theta_var_within_mark_test$spearman_rho_centred),
+    check_quoted("Results: detection errors", "p within marks", "0.19", theta_var_within_mark_test$spearman_p_centred),
+    check_quoted("Results: detection errors", "median false-negative rate, H3K27me3 libraries from LPs", "0.06",
+                 theta_error_summary %>% filter(mark == "H3K27me3", celltype == "LP") %>% pull(median_false_negative_rate)),
+    check_statement("Results: detection errors",
+                    "H3K27me3 as variable in LPs as in the other cell types: LP's fraction of occupied bins with theta < 0.5 lies within the other three cell types' range",
+                    "as variable",
+                    sprintf("LP %.3f; others %.3f-%.3f", h3k27me3_lp_variability, min(h3k27me3_other_variability), max(h3k27me3_other_variability)),
+                    between(h3k27me3_lp_variability, min(h3k27me3_other_variability), max(h3k27me3_other_variability))),
+    check_statement("Results: detection errors",
+                    "H3K36me3 is the other mark with high false-negative rates: the two highest median false-negative rates over all libraries are H3K36me3 and H3K27me3",
+                    "the other mark with high false-negative rates",
+                    str_c(sprintf("%s %.3f", fnr_by_mark$mark, fnr_by_mark$median_false_negative_rate), collapse = "; "),
+                    setequal(fnr_by_mark$mark[1:2], c("H3K36me3", "H3K27me3"))),
+    check_statement("Results: detection errors",
+                    "H3K36me3 as variable as H3K27me3: the ranges of the fraction of occupied bins with theta < 0.5 over the four cell types overlap",
+                    "as variable",
+                    sprintf("H3K36me3 %.3f-%.3f; H3K27me3 %.3f-%.3f", min(h3k36me3_variability), max(h3k36me3_variability),
+                            min(h3k27me3_variability), max(h3k27me3_variability)),
+                    max(h3k36me3_variability) >= min(h3k27me3_variability) & min(h3k36me3_variability) <= max(h3k27me3_variability))
+  )
+
+# ─── Results and Fig. S6 caption: the model's confidence (section 4c) ─────────
+if (const_run_theta_ci_section) {
+  # genome-wide share of occupied bins with an upper bound < 0.75, one row per modality (24)
+  confidence_all <- theta_confidence %>% filter(feature == "all")
+  confidence_h3k27me3 <- confidence_all %>% filter(mark == "H3K27me3") %>% pull(frac_confidently_below_consistent)
+  confidence_active   <- confidence_all %>% filter(mark %in% c("H3K27ac", "H3K4me3")) %>% pull(frac_confidently_below_consistent)
+
+  # Of the occupied bins below the bar, the share called by a single library, per modality:
+  # where libraries miss more, a bin needs fewer calls to fall below the bar.
+  # Form: 24 rows; columns mark, celltype, share_below_bar_single_call.
+  below_bar_single_call <-
+    theta_confidence_by_calls %>%
+    group_by(mark, celltype) %>%
+    summarize(share_below_bar_single_call = sum(n_upper_below_consistent[n_called == 1]) / sum(n_upper_below_consistent),
+              .groups = "drop")
+  single_call_below_bar_h3k27me3 <- below_bar_single_call %>% filter(mark == "H3K27me3") %>% pull(share_below_bar_single_call)
+  single_call_below_bar_h3k27ac  <- below_bar_single_call %>% filter(mark == "H3K27ac")  %>% pull(share_below_bar_single_call)
+
+  # share of occupied H3K27me3 bins called by a single library, per cell type (4 values)
+  single_call_h3k27me3 <-
+    theta_confidence_by_calls %>%
+    filter(mark == "H3K27me3", n_called == 1) %>%
+    pull(frac_of_occupied)
+
+  numbers_confidence <-
+    bind_rows(
+      check_quoted("Results: detection errors", "H3K27me3: % of occupied bins with upper bound < 0.75, lowest cell type", "48", 100 * min(confidence_h3k27me3)),
+      check_quoted("Results: detection errors", "H3K27me3: % of occupied bins with upper bound < 0.75, highest cell type", "52", 100 * max(confidence_h3k27me3)),
+      check_quoted("Results: detection errors", "H3K27ac and H3K4me3: % of occupied bins with upper bound < 0.75, lowest", "34", 100 * min(confidence_active)),
+      check_quoted("Results: detection errors", "H3K27ac and H3K4me3: % of occupied bins with upper bound < 0.75, highest", "42", 100 * max(confidence_active)),
+      check_quoted("Fig. S6 caption", "H3K27me3: % of bins below the bar called by a single library, lowest cell type", "80", 100 * min(single_call_below_bar_h3k27me3)),
+      check_quoted("Fig. S6 caption", "H3K27me3: % of bins below the bar called by a single library, highest cell type", "100", 100 * max(single_call_below_bar_h3k27me3)),
+      check_statement("Fig. S6 caption",
+                      "about two-thirds of H3K27ac bins below the bar are called by a single library: between 60% and 72% in every cell type",
+                      "about two-thirds",
+                      sprintf("%.3f-%.3f", min(single_call_below_bar_h3k27ac), max(single_call_below_bar_h3k27ac)),
+                      all(between(single_call_below_bar_h3k27ac, 0.60, 0.72))),
+      check_quoted("Chat only (not in the manuscript)", "% of occupied H3K27me3 bins called by a single library, lowest cell type", "38", 100 * min(single_call_h3k27me3)),
+      check_quoted("Chat only (not in the manuscript)", "% of occupied H3K27me3 bins called by a single library, highest cell type", "52", 100 * max(single_call_h3k27me3))
+    )
+} else {
+  numbers_confidence <- tibble()
+}
+
+# ─── Results: expression coupling ─────────────────────────────────────────────
+# Peak-call tests, primary presence rule, all eligible genes: one row per analysis and cell
+# type (20 rows)
+coupling_primary <-
+  coupling_tests %>%
+  filter(rule == const_rule_genes_primary, stratum_type == "all") %>%
+  mutate(analysis = as.character(analysis),
+         celltype = as.character(celltype))
+
+# One value of coupling_primary, for one analysis and cell type
+coupling_value <- function(current_analysis, current_celltype, column) {
+  coupling_primary %>%
+    filter(analysis == current_analysis, celltype == current_celltype) %>%
+    pull(all_of(column))
+}
+
+# The active marks: H3K27ac at promoters (4 rows), and H3K4me3 at promoters with H3K36me3
+# over gene bodies (8 rows)
+coupling_h3k27ac      <- coupling_primary %>% filter(analysis == "H3K27ac (promoter)")
+coupling_other_active <- coupling_primary %>% filter(analysis %in% c("H3K4me3 (promoter)", "H3K36me3 (gene body)"))
+
+# Fig. S6d: whether each point lies beyond its gray bar in the expected direction (below the
+# lower end for H3K27me3, above the upper end for the active marks), beside whether its
+# one-sided p is below 0.05. Form: 20 rows (5 analyses x 4 cell types).
+coupling_bar_agrees <-                                                                           # NEW
+  coupling_primary %>%
+  mutate(beyond_bar = if_else(expected_sign < 0,
+                              median_delta_observed < null_median_q05,
+                              median_delta_observed > null_median_q95),
+         agrees     = beyond_bar == (p_expected_direction < 0.05)) %>%
+  select(analysis, celltype, median_delta_observed, null_median_q05, null_median_q95,
+         p_expected_direction, beyond_bar, agrees)
+
+numbers_coupling <-
+  bind_rows(
+    check_quoted("Results: expression coupling", "H3K27me3 promoters: median expression difference, LC (log2(RPKM + 1))", "-0.26", coupling_value("H3K27me3 (promoter)", "LC", "median_delta_observed")),
+    check_quoted("Results: expression coupling", "H3K27me3 promoters: median expression difference, LP", "-0.13", coupling_value("H3K27me3 (promoter)", "LP", "median_delta_observed")),
+    check_quoted("Results: expression coupling", "H3K27me3 promoters: median expression difference, BC", "-0.16", coupling_value("H3K27me3 (promoter)", "BC", "median_delta_observed")),
+    check_quoted("Results: expression coupling", "H3K27me3 promoters: exact permutation p, LC", "0.0004", coupling_value("H3K27me3 (promoter)", "LC", "p_expected_direction")),
+    check_quoted("Results: expression coupling", "H3K27me3 promoters: exact permutation p, LP", "0.026", coupling_value("H3K27me3 (promoter)", "LP", "p_expected_direction")),
+    check_quoted("Results: expression coupling", "H3K27me3 promoters: exact permutation p, BC", "0.006", coupling_value("H3K27me3 (promoter)", "BC", "p_expected_direction")),
+    check_quoted("Results: expression coupling", "H3K27me3 promoters: exact permutation p, SC", "0.43", coupling_value("H3K27me3 (promoter)", "SC", "p_expected_direction")),
+    check_quoted("Results: expression coupling", "H3K27me3 gene bodies: median expression difference, LC", "-0.31", coupling_value("H3K27me3 (gene body)", "LC", "median_delta_observed")),
+    check_quoted("Results: expression coupling", "H3K27me3 gene bodies: median expression difference, LP", "-0.24", coupling_value("H3K27me3 (gene body)", "LP", "median_delta_observed")),
+    check_quoted("Results: expression coupling", "H3K27me3 gene bodies: exact permutation p, LC", "0.0004", coupling_value("H3K27me3 (gene body)", "LC", "p_expected_direction")),
+    check_quoted("Results: expression coupling", "H3K27me3 gene bodies: exact permutation p, LP", "0.012", coupling_value("H3K27me3 (gene body)", "LP", "p_expected_direction")),
+    check_quoted("Results: expression coupling", "H3K27me3 gene bodies: exact permutation p, BC", "0.28", coupling_value("H3K27me3 (gene body)", "BC", "p_expected_direction")),
+    check_quoted("Results: expression coupling", "H3K27me3 gene bodies: exact permutation p, SC", "0.06", coupling_value("H3K27me3 (gene body)", "SC", "p_expected_direction")),
+    check_statement("Results: expression coupling",
+                    "H3K27ac promoters: higher expression with a peak in all four cell types, every p below 0.003",
+                    "all four cell types; p < 0.003",
+                    sprintf("differences %.3f-%.3f; largest p %.4f", min(coupling_h3k27ac$median_delta_observed),
+                            max(coupling_h3k27ac$median_delta_observed), max(coupling_h3k27ac$p_expected_direction)),
+                    all(coupling_h3k27ac$median_delta_observed > 0) & max(coupling_h3k27ac$p_expected_direction) < 0.003),
+    check_quoted("Results: expression coupling", "H3K27ac promoters: smallest median difference", "0.03", min(coupling_h3k27ac$median_delta_observed)),
+    check_quoted("Results: expression coupling", "H3K27ac promoters: largest median difference", "0.07", max(coupling_h3k27ac$median_delta_observed)),
+    check_statement("Results: expression coupling",
+                    "H3K4me3 promoters and H3K36me3 gene bodies: positive difference in every cell type",
+                    "positive in every cell type",
+                    sprintf("%d of %d positive", sum(coupling_other_active$median_delta_observed > 0), nrow(coupling_other_active)),
+                    all(coupling_other_active$median_delta_observed > 0)),
+    check_quoted("Results: expression coupling", "H3K4me3 and H3K36me3: smallest median difference", "0.02", min(coupling_other_active$median_delta_observed)),
+    check_quoted("Results: expression coupling", "H3K4me3 and H3K36me3: largest median difference", "0.07", max(coupling_other_active$median_delta_observed)),
+    check_quoted("Results: expression coupling", "H3K4me3 and H3K36me3: tests with p < 0.05, of eight", "3", sum(coupling_other_active$p_expected_direction < 0.05)),
+    check_statement("Fig. S6 caption",                                                                                                                                                     # NEW
+                    "panel d: a point lies beyond its gray bar in the expected direction exactly when its one-sided p < 0.05, in all 20 tests",
+                    "beyond its bar = one-sided p < 0.05",
+                    sprintf("%d of %d tests agree", sum(coupling_bar_agrees$agrees), nrow(coupling_bar_agrees)),
+                    all(coupling_bar_agrees$agrees))
+  )
+
+# ─── Methods ──────────────────────────────────────────────────────────────────
+numbers_methods <-
+  bind_rows(
+    check_quoted("Methods", "libraries in the Bayesian model", "179", sum(library_index$used)),
+    check_quoted("Methods", "primary-cell libraries", "191", nrow(library_index)),
+    check_quoted("Methods", "libraries excluded", "12", sum(!library_index$used)),
+    check_statement("Methods", "the excluded libraries are all from Individual 2", "all from Individual 2",
+                    str_c(sort(unique(library_index$individual[!library_index$used])), collapse = ", "),
+                    all(library_index$individual[!library_index$used] == "Individual_2")),
+    check_statement("Methods", "exact null from all 5,040 or 40,320 reassignments (seven or eight individuals)", "5,040 or 40,320",
+                    str_c(sort(unique(coupling_tests$n_orderings)), collapse = ", "),
+                    setequal(unique(coupling_tests$n_orderings), c(5040, 40320)))
+  )
+
+# ─── all rows, written to output/ ─────────────────────────────────────────────
+# Form: one row per quoted number or statement (about 40 rows); columns passage, quantity,
+# quoted, computed, matches.
+manuscript_numbers <-
+  bind_rows(numbers_detection, numbers_confidence, numbers_coupling, numbers_methods)
+
+write_csv(manuscript_numbers, path_manuscript_numbers)
+
+message(sum(!manuscript_numbers$matches, na.rm = TRUE), " of ", nrow(manuscript_numbers),
+        " quoted numbers or statements do not match this run; see ", path_manuscript_numbers)
+
+```
